@@ -1,12 +1,11 @@
-"""Isolated DDP Stage-1 entry point, reusing the production model and dataset."""
+"""Stage-1 DDP training, reusing the shared PaliGemma model and dataset."""
 
 import os
 import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-TEST_DIR = Path(__file__).resolve().parent
-ROOT = TEST_DIR.parent
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "vad"))
 
 import hashlib
@@ -28,7 +27,10 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class DDPTrainingArguments(stage1.VADTrainingArguments):
-    output_dir: str = field(default=str(TEST_DIR / "artifacts" / "training"))
+    output_dir: str = field(default=os.environ.get(
+        "PALIGEMMA_TRAIN_ROOT",
+        str(Path(stage1.CKPT_ROOT) / "paligemma2-3b-vad-lora-384-combined-binary"),
+    ))
     gradient_accumulation_steps: int = field(default=4)
     gradient_checkpointing: bool = field(default=True)
     ddp_find_unused_parameters: bool = field(default=False)
@@ -200,8 +202,6 @@ def train():
     parser = HfArgumentParser((stage1.ModelArguments, stage1.DataArguments, DDPTrainingArguments))
     model_args, data_args, args = parser.parse_args_into_dataclasses()
     output = Path(args.output_dir).resolve()
-    if not output.is_relative_to(TEST_DIR):
-        raise ValueError("This isolated entry point requires output_dir inside test/")
     timestamp = [datetime.now().strftime("%Y%m%d_%H%M%S_%f") if args.process_index == 0 else None]
     if dist.is_initialized():
         dist.broadcast_object_list(timestamp, src=0)

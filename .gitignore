@@ -9,6 +9,12 @@ dist
 *.log
 *.log.*
 scripts/config/paths.local.sh
+.cache/reactvau/
+
+# Generated experiment reports (keep analysis scripts in logs/ trackable).
+/logs/**/*.json
+/logs/**/*.csv
+events.out.tfevents.*
 
 # Editor
 .idea

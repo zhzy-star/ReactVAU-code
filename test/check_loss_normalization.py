@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vad"))
 runtime = Path(__file__).resolve().parent / "artifacts" / "runtime"
 for name, suffix in (("XDG_CACHE_HOME", "cache"), ("HF_HOME", "huggingface"),
                      ("TRITON_CACHE_DIR", "triton")):

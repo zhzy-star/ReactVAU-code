@@ -44,6 +44,9 @@ export VAD_TRAIN_ROOT="${VAD_TRAIN_ROOT:-${REACTVAU_ROOT}/vad/vad_data/paligemma
 
 # PaliGemma detection module.
 export PALIGEMMA_MODEL_PATH="${PALIGEMMA_MODEL_PATH:-${CKPT_ROOT}/paligemma2-3b-mix-448}"
+# Training creates a unique training_<timestamp>/ directory below this root.
+# Point PALIGEMMA_LORA_PATH at the selected completed run for downstream use.
+export PALIGEMMA_TRAIN_ROOT="${PALIGEMMA_TRAIN_ROOT:-${CKPT_ROOT}/paligemma2-3b-vad-lora-384-combined-binary}"
 export PALIGEMMA_LORA_PATH="${PALIGEMMA_LORA_PATH:-${CKPT_ROOT}/paligemma2-3b-vad-lora-384-combined-binary/training_384}"
 export PALIGEMMA_SF_WEIGHTS="${PALIGEMMA_SF_WEIGHTS:-${CKPT_ROOT}/extracted_weights/streamforest_vision_encoder_with_prefix.safetensors}"
 

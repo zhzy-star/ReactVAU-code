@@ -137,7 +137,7 @@ def verify_reload(run_dir, image_root):
     from safetensors.torch import load_file
     from transformers import AutoProcessor
 
-    sys.path.insert(0, str(HERE))
+    sys.path.insert(0, str(ROOT / "vad"))
     import train_paligemma_vad_384_ddp as ddp
 
     config = json.loads((run_dir / "training_config.json").read_text())
@@ -216,6 +216,7 @@ def main():
     data_path = session / "smoke_data.json"
     report["data"] = prepare_data(data_path, image_root)
     env = dict(os.environ, DATA_PATH=str(data_path), IMAGE_ROOT=str(image_root),
+               STAGE1_RUNTIME_ROOT=str(HERE / "artifacts" / "runtime"),
                OUTPUT_DIR=str(session / "outputs"), NPROC_PER_NODE=str(world_size), BATCH_SIZE="2",
                GRAD_ACCUM=str(grad_accum), MAX_STEPS="2", LOGGING_STEPS="1", SAVE_STEPS="2",
                EVAL_STEPS="1", SMOKE_AUDIT="True", DATALOADER_NUM_WORKERS="2",
@@ -224,7 +225,7 @@ def main():
     try:
         print(f"Running {world_size}-GPU smoke test; log: {session / 'launcher.log'}", flush=True)
         with (session / "launcher.log").open("w") as log:
-            subprocess.run(["bash", str(HERE / "train_paligemma_vad_384_ddp.sh")],
+            subprocess.run(["bash", str(ROOT / "scripts/train/finetune-vad/train_paligemma_vad_384.sh")],
                            env=env, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                            timeout=1200, check=True)
         runs = list((session / "outputs").glob("training_*"))

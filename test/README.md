@@ -1,25 +1,27 @@
-# Stage-1 isolated DDP training
+# Stage-1 DDP training and isolated tests
 
-All new code, caches, logs, smoke data, checkpoints, and adapters live in `test/`.
-The original training entry point and `requirements.txt` are unchanged. Model
-weights and grid images are read from the existing project paths. The Python
-entry point reuses the production dataset/model code instead of copying it.
+The production entry point is `vad/train_paligemma_vad_384_ddp.py`, launched by
+`scripts/train/finetune-vad/train_paligemma_vad_384.sh`. It reuses the shared
+dataset/model code in `vad/train_paligemma_vad_384.py`. Tests call that same
+production implementation and retain their generated data, caches, logs,
+checkpoints, and adapters under `test/artifacts/`. Model weights and grid images
+are read from the existing project paths; `requirements.txt` is unchanged.
 
 Run from the repository root:
 
 ```bash
 # Full training: four GPUs, batch 2 per GPU, accumulation 4, global batch 32.
-bash test/train_paligemma_vad_384_ddp.sh
+bash scripts/train/finetune-vad/train_paligemma_vad_384.sh
 
 # Real-model smoke test: four GPUs, two optimizer steps, eval every step/save every two,
 # global batch 32, no warmup, then saved adapter/processor reload and inference.
 bash test/smoke_ddp.sh
 
 # Optional two-GPU mode, retaining global batch 32 (accumulation 8).
-CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 bash test/train_paligemma_vad_384_ddp.sh
+CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 bash scripts/train/finetune-vad/train_paligemma_vad_384.sh
 
 # Optional single-GPU mode, retaining global batch 32.
-CUDA_VISIBLE_DEVICES=0 NPROC_PER_NODE=1 bash test/train_paligemma_vad_384_ddp.sh
+CUDA_VISIBLE_DEVICES=0 NPROC_PER_NODE=1 bash scripts/train/finetune-vad/train_paligemma_vad_384.sh
 
 # CPU gradient-equivalence checks (also run by the smoke test).
 conda run -n ReactVAU python -B test/check_loss_normalization.py
@@ -30,17 +32,20 @@ conda run -n ReactVAU python -B test/check_checkpoint_lifecycle.py
 
 The launcher reads the existing `scripts/config/paths.sh` and optional local
 overrides. `MODEL_PATH`, `STREAMFOREST_WEIGHTS`, `DATA_PATH`, and `IMAGE_ROOT`
-remain configurable. Outputs default to `test/artifacts/training/`; overriding
-`OUTPUT_DIR` requires a path inside `test/`. Each launch creates one shared,
-unique run directory. Each rank has its own log; only rank 0 writes shared
-metadata, history, and final adapter files. Exceptions propagate to torchrun.
+remain configurable. Production outputs default to `PALIGEMMA_TRAIN_ROOT`
+(`ckpt/paligemma2-3b-vad-lora-384-combined-binary/`); `OUTPUT_DIR` overrides this
+parent directory without a `test/` restriction. Each launch creates one shared,
+unique `training_<timestamp>/` directory. Each rank has its own log; only rank 0
+writes shared metadata, history, and final adapter files. Exceptions propagate
+to torchrun. Runtime files default to `.cache/reactvau/stage1/`, configurable
+through `STAGE1_RUNTIME_ROOT` and the individual cache environment variables.
+The smoke runner overrides output and runtime paths to keep its files in `test/`.
 
 The implementation targets the pinned environment in `requirements.txt`:
 PyTorch 2.5.1, Transformers 4.47.1, Accelerate 0.34.2, PEFT 0.14.0. No dependency
 installation or upgrade is performed. Flash Attention is not required.
-The launchers use the CUDA runtime bundled with PyTorch (cu124 in the checked
-environment), rather than prepending the original script's system CUDA 12.1
-libraries or forcing bitsandbytes to load CUDA 12.1.
+The launcher lets PyTorch and bitsandbytes select their packaged CUDA runtime;
+it does not prepend system CUDA libraries or force a bitsandbytes CUDA version.
 
 Important compatibility changes:
 
