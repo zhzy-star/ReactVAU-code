@@ -1,5 +1,35 @@
 # Stage-1 DDP training and isolated tests
 
+## Single-frame pipeline modes
+
+Select standalone Fast evaluation with `--eval-mode fast` (the default), or
+precompute training scores, train a new Slow, and evaluate Fast+Slow plus HIVAU
+with `--eval-mode full`. Full mode skips standalone Fast evaluation.
+`--full-pipeline` is an alias for full mode with the same behavior.
+`--dataset` selects VAD evaluation datasets; `--dataset none` skips VAD
+evaluation while full mode still precomputes scores, trains Slow, and evaluates HIVAU.
+
+Reuse a completed single-frame Fast adapter to skip data generation and Fast
+training. Each invocation creates a new run directory and full mode creates
+a new Slow checkpoint:
+
+```bash
+bash scripts/run_pipeline_single_frame.sh --eval-mode fast \
+  --fast-adapter /path/to/training_TIMESTAMP --dataset ucf-crime
+
+bash scripts/run_pipeline_single_frame.sh --eval-mode full \
+  --fast-adapter /path/to/training_TIMESTAMP --dataset ucf-crime
+
+# Preview stages without running models or creating output files.
+bash scripts/run_pipeline_single_frame.sh --eval-mode full \
+  --fast-adapter /path/to/training_TIMESTAMP --dataset both --dry-run
+
+# CPU orchestration checks using mock stages; no real training or evaluation.
+conda run -n ReactVAU python -B test/check_pipeline_single_frame.py
+```
+
+## Stage-1 DDP checks
+
 The production entry point is `vad/train_paligemma_vad_384_ddp.py`, launched by
 `scripts/train/finetune-vad/train_paligemma_vad_384.sh`. It reuses the shared
 dataset/model code in `vad/train_paligemma_vad_384.py`. Tests call that same

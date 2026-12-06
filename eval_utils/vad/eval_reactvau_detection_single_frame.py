@@ -1,0 +1,1914 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# NVIDIA CORPORATION and its licensors retain all intellectual property
+# and proprietary rights in and to this software, related documentation
+# and any modifications thereto.  Any use, reproduction, disclosure or
+# distribution of this software and related documentation without an express
+# license agreement from NVIDIA CORPORATION is strictly prohibited.
+
+"""
+Combined PaliGemma + StreamForest Video Anomaly Detection Evaluation Script
+
+Architecture:
+    PaliGemma2-3B (Detection Module) + StreamForest-Qwen2-7B (Reasoning Module)
+
+Pipeline:
+    1. Video sampled at 4 FPS. Every 4 frames (1 second) → last frame → PaliGemma detection.
+       Simultaneously, the last frame of each second is fed into StreamForest's MemoryManager.
+    2. When PaliGemma detects an anomaly (score > threshold), StreamForest is triggered for 
+       deep reasoning verification using its accumulated visual memory.
+    3. PaliGemma's anomaly score is embedded in the StreamForest verification
+       prompt when the detector score exceeds the trigger threshold.
+
+Scoring:
+    - If PaliGemma says Normal → final score = PaliGemma score (low)
+    - If PaliGemma says Anomaly → trigger StreamForest → final score from StreamForest logits
+    - Metrics computed at frame level (same as eval_paligemma_detection.py)
+"""
+
+from detect_utils import compute_metrics, gaussian_smooth_1d, OnlineSmoother, load_anno_txt, make_gt_labels_from_anno
+from llava.model.multimodal_projector.memory_manager import MemoryManager
+from llava.conversation import conv_templates, SeparatorStyle
+from llava.constants import IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_TOKEN
+from llava.mm_utils import get_model_name_from_path, tokenizer_image_token, KeywordsStoppingCriteria
+from llava.model.builder import load_pretrained_model
+from vad.input_single_frame import (
+    create_single_frame_image, input_metadata, validate_sampling,
+    validate_batch, validate_model_and_processor,
+    validate_fast_configuration,
+)
+from vad.get_prompt_single_frame import (
+    get_single_frame_prompt,
+    get_sf_prompt,
+)
+from peft import PeftModel
+from transformers import AutoProcessor, PaliGemmaForConditionalGeneration
+from safetensors.torch import load_file as safetensors_load_file
+import types
+from tqdm import tqdm
+from PIL import Image
+import PIL.Image
+import numpy as np
+import traceback
+import warnings
+import logging
+import datetime
+import time
+import random
+import argparse
+import torch.nn.functional as F
+import torch
+import torch.distributed as dist
+import json
+import cv2
+import os
+import sys
+import shutil
+
+# Add ReactVAU path dynamically — MUST be before any imports that depend on it
+ReactVAU_ROOT = os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
+if ReactVAU_ROOT not in sys.path:
+    sys.path.insert(0, ReactVAU_ROOT)
+
+
+# Also ensure the eval_utils/vad directory is on path for detect_utils
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+
+# Suppress warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+
+
+# ===================== Single-frame input (same as eval_paligemma) =====================
+# Fast input is a full 384x384 frame; group timing remains unchanged.
+
+
+
+
+
+
+
+
+
+
+# ===================== StreamForest Vision Encoder (384x384 support) =====================
+def load_streamforest_vision_weights(model, weights_path: str):
+    """Replace PaliGemma's vision encoder with StreamForest's SigLIP-384 weights."""
+    logging.info(f"Loading StreamForest vision weights from: {weights_path}")
+
+    stream_weights = safetensors_load_file(weights_path)
+    logging.info(f"  Loaded {len(stream_weights)} tensors from StreamForest")
+
+    remapped = {}
+    for key, value in stream_weights.items():
+        if key.startswith("vision_model."):
+            remapped[key] = value
+
+    pos_key = "vision_model.embeddings.position_embedding.weight"
+    if pos_key in remapped:
+        new_pos_shape = remapped[pos_key].shape
+        old_pos_shape = model.vision_tower.vision_model.embeddings.position_embedding.weight.shape
+        logging.info(
+            f"  Position embedding: {old_pos_shape} -> {new_pos_shape}")
+
+        new_num_positions = new_pos_shape[0]
+        embed_dim = new_pos_shape[1]
+
+        model.vision_tower.vision_model.embeddings.position_embedding = torch.nn.Embedding(
+            new_num_positions, embed_dim
+        ).to(model.device).to(model.dtype)
+        logging.info(
+            f"  Resized position embedding to {new_num_positions} positions")
+
+    missing, unexpected = model.vision_tower.load_state_dict(
+        remapped, strict=False)
+    logging.info(f"  Missing keys (kept from PaliGemma): {len(missing)}")
+    logging.info(f"  Unexpected keys: {len(unexpected)}")
+
+    model.vision_tower.vision_model.embeddings.num_positions = 729
+    embeddings_module = model.vision_tower.vision_model.embeddings
+    embeddings_module.register_buffer(
+        "position_ids",
+        torch.arange(729, device=model.device).expand((1, -1)),
+        persistent=False,
+    )
+
+    model.config.vision_config.image_size = 384
+    model.config.vision_config.num_image_tokens = 729
+    model.config.vision_config.num_positions = 729
+    model.config.text_config.num_image_tokens = 729
+
+    logging.info(f"  Config updated: image_size=384, num_image_tokens=729")
+    return model
+
+
+def patch_vision_feature_layer(model, select_layer: int = -2):
+    """Monkey-patch get_image_features to extract from a specific encoder layer."""
+    # Determine the target model to patch
+    # After merge_and_unload(): PaliGemmaForConditionalGeneration -> patch directly
+    # During PEFT training: PeftModel -> need base_model.model
+    if hasattr(model, 'get_image_features'):
+        target = model
+    elif hasattr(model, 'base_model') and hasattr(model.base_model, 'model'):
+        target = model.base_model.model
+    else:
+        target = model
+
+    def get_image_features_with_layer_select(self, pixel_values):
+        image_outputs = self.vision_tower(
+            pixel_values, output_hidden_states=True)
+        selected_image_feature = image_outputs.hidden_states[select_layer]
+        image_features = self.multi_modal_projector(selected_image_feature)
+        image_features = image_features / (self.config.hidden_size ** 0.5)
+        return image_features
+
+    target.get_image_features = types.MethodType(
+        get_image_features_with_layer_select, target
+    )
+    logging.info(f"  Patched get_image_features to use layer {select_layer}")
+    return model
+
+
+# ===================== PaliGemma Detection Module =====================
+
+class PaliGemmaDetector:
+    """PaliGemma2-3B based fast anomaly detection module."""
+
+    def __init__(
+        self,
+        model_path: str,
+        lora_path: str = None,
+        device: str = "cuda:0",
+        torch_dtype: torch.dtype = torch.bfloat16,
+        attn_implementation: str = "eager",
+        image_size: int = 384,
+        streamforest_weights_path: str = None,
+        vision_feature_layer: int = -2,
+    ):
+        self.device = torch.device(device)
+        self.torch_dtype = torch_dtype
+        validate_fast_configuration(image_size, streamforest_weights_path, lora_path)
+        self.image_size = image_size
+
+        logging.info(f"[PaliGemma] Loading model from {model_path}...")
+        logging.info(f"[PaliGemma] Image size: {image_size}x{image_size}")
+        self.processor = AutoProcessor.from_pretrained(model_path)
+        self.model = PaliGemmaForConditionalGeneration.from_pretrained(
+            model_path,
+            torch_dtype=torch_dtype,
+            device_map=device,
+            attn_implementation=attn_implementation,
+        )
+
+        # Load StreamForest vision encoder for 384x384 mode
+        if image_size == 384 and streamforest_weights_path:
+            self.model = load_streamforest_vision_weights(
+                self.model, streamforest_weights_path)
+            self.processor.image_processor.size = {"height": 384, "width": 384}
+            self.processor.image_processor.image_seq_length = 729
+            self.processor.image_seq_length = 729
+            logging.info(
+                f"[PaliGemma] Processor updated for 384x384 (729 image tokens)")
+
+        if lora_path is not None and os.path.exists(lora_path):
+            logging.info(
+                f"[PaliGemma] Loading LoRA adapter from {lora_path}...")
+            self.model = PeftModel.from_pretrained(
+                self.model, lora_path, torch_dtype=torch_dtype, torch_device="cpu")
+            self.model = self.model.merge_and_unload()
+            logging.info("[PaliGemma] LoRA adapter loaded and merged")
+
+        # Patch vision feature layer AFTER LoRA merge (for 384 mode)
+        if image_size == 384 and streamforest_weights_path and vision_feature_layer != -1:
+            self.model = patch_vision_feature_layer(
+                self.model, select_layer=vision_feature_layer)
+
+        validate_model_and_processor(self.model, self.processor)
+        self.model.eval()
+
+        # Token IDs
+        self.yes_token_id = self._get_token_id("Yes")
+        self.no_token_id = self._get_token_id("No")
+        self.yes_lower_token_id = self._get_token_id("yes")
+        self.no_lower_token_id = self._get_token_id("no")
+
+        logging.info(
+            f"[PaliGemma] Model loaded. Yes={self.yes_token_id}, No={self.no_token_id}")
+
+    def _get_token_id(self, word: str) -> int:
+        tokens = self.processor.tokenizer.encode(
+            word, add_special_tokens=False)
+        return tokens[0] if tokens else -1
+
+    def score_frame(self, single_frame_image: Image.Image, prompt: str) -> float:
+        """Get anomaly score from logits for a single video frame."""
+        if single_frame_image is None:
+            return 0.0
+        full_prompt = f"<image>{prompt}"
+        inputs = self.processor(
+            text=full_prompt, images=single_frame_image, return_tensors="pt").to(self.device)
+        validate_batch(inputs, self.model.config.image_token_index)
+        if "pixel_values" in inputs:
+            inputs["pixel_values"] = inputs["pixel_values"].to(
+                self.torch_dtype)
+
+        with torch.inference_mode():
+            outputs = self.model(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                pixel_values=inputs["pixel_values"],
+                num_logits_to_keep=1,
+            )
+            last_logits = outputs.logits[0, -1]
+            yes_logit = max(last_logits[self.yes_token_id].float(
+            ), last_logits[self.yes_lower_token_id].float())
+            no_logit = max(last_logits[self.no_token_id].float(
+            ), last_logits[self.no_lower_token_id].float())
+            probs = F.softmax(torch.stack([yes_logit, no_logit]), dim=0)
+            return probs[0].item()
+
+    def batch_score_frames(self, single_frame_images: list, prompt: str) -> list:
+        """Batch scoring for multiple single-frame images."""
+        if not single_frame_images:
+            return []
+        valid_indices = [i for i, img in enumerate(
+            single_frame_images) if img is not None]
+        valid_images = [single_frame_images[i] for i in valid_indices]
+        if not valid_images:
+            return [0.0] * len(single_frame_images)
+
+        full_prompt = f"<image>{prompt}"
+        prompts = [full_prompt] * len(valid_images)
+        inputs = self.processor(text=prompts, images=valid_images,
+                                return_tensors="pt", padding=True).to(self.device)
+        validate_batch(inputs, self.model.config.image_token_index)
+        if "pixel_values" in inputs:
+            inputs["pixel_values"] = inputs["pixel_values"].to(
+                self.torch_dtype)
+
+        with torch.inference_mode():
+            outputs = self.model(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                pixel_values=inputs["pixel_values"],
+                num_logits_to_keep=1,
+            )
+            logits = outputs.logits
+            batch_scores = []
+            for batch_idx in range(len(valid_images)):
+                last_logits = logits[batch_idx, -1]
+                yes_logit = max(last_logits[self.yes_token_id].float(
+                ), last_logits[self.yes_lower_token_id].float())
+                no_logit = max(last_logits[self.no_token_id].float(
+                ), last_logits[self.no_lower_token_id].float())
+                probs = F.softmax(torch.stack([yes_logit, no_logit]), dim=0)
+                batch_scores.append(probs[0].item())
+
+        final_scores = [0.0] * len(single_frame_images)
+        for orig_idx, score in zip(valid_indices, batch_scores):
+            final_scores[orig_idx] = score
+        return final_scores
+
+# ===================== StreamForest Reasoning Module =====================
+
+class StreamForestReasoner:
+    """StreamForest-Qwen2-7B based deep reasoning module with visual memory."""
+
+    def __init__(
+        self,
+        model_path: str,
+        model_base: str = None,
+        conv_template: str = "qwen_2",
+        device: str = "cuda:0",
+        time_msg_style: str = "short_online_v2",
+        load_4bit: bool = False,
+        load_8bit: bool = False,
+    ):
+        self.conv_template = conv_template
+        self.device = torch.device(device)
+        self.time_msg_style = time_msg_style
+
+        if model_base is not None and model_base.strip() == "":
+            model_base = None
+
+        logging.info(f"[StreamForest] Loading model from {model_path}...")
+        if model_base:
+            logging.info(f"[StreamForest] Base model: {model_base}")
+        if load_4bit:
+            logging.info("[StreamForest] Quantization: 4-bit (NF4)")
+        elif load_8bit:
+            logging.info("[StreamForest] Quantization: 8-bit")
+
+        model_name = get_model_name_from_path(model_path)
+        self.tokenizer, self.model, self.image_processor, self.max_length = load_pretrained_model(
+            model_path,
+            model_base=model_base,
+            model_name=model_name,
+            device_map=device,
+            multimodal=True,
+            load_4bit=load_4bit,
+            load_8bit=load_8bit,
+            attn_implementation="sdpa",
+        )
+        self.model.eval()
+
+        self.vision_tower = self.model.get_vision_tower()
+        self.mm_projector = self.model.get_model().mm_projector
+
+        # Yes/No token IDs (both capitalized and lowercase for CoT generation parsing)
+        self.positive_token_id = self._get_token_id("Yes")
+        self.negative_token_id = self._get_token_id("No")
+        self.positive_lower_token_id = self._get_token_id("yes")
+        self.negative_lower_token_id = self._get_token_id("no")
+
+        # Rating digit token IDs (for 1-9 rating scale scoring)
+        self.digit_token_ids = {}
+        for digit in range(1, 10):
+            tid = self._get_token_id(str(digit))
+            self.digit_token_ids[digit] = tid
+        logging.info(f"[StreamForest] Digit token IDs: {self.digit_token_ids}")
+
+        # Pad token
+        if self.tokenizer.pad_token_id is None:
+            if "qwen" in self.tokenizer.name_or_path.lower():
+                self.tokenizer.pad_token_id = 151643
+
+        logging.info(
+            f"[StreamForest] Model loaded. Yes={self.positive_token_id}, No={self.negative_token_id}, "
+            f"yes={self.positive_lower_token_id}, no={self.negative_lower_token_id}")
+
+    def _get_token_id(self, word: str) -> int:
+        tokens = self.tokenizer.encode(word, add_special_tokens=False)
+        return tokens[0] if tokens else None
+
+    def encode_frame(self, pil_frame: PIL.Image.Image) -> torch.Tensor:
+        """Encode a single frame through the vision tower. Returns [H*W, C] features."""
+        with torch.inference_mode():
+            frame_tensor = self.image_processor.preprocess(
+                [pil_frame], return_tensors="pt"
+            )["pixel_values"].to(dtype=self.model.dtype, device=self.device)
+            frame_features = self.vision_tower(frame_tensor)
+            return frame_features[0]  # [H*W, C]
+
+    def encode_frames_batch(self, pil_frames: list) -> torch.Tensor:
+        """Encode multiple frames in a single batch forward pass through the vision tower.
+        
+        More efficient than calling encode_frame() in a loop since it utilizes
+        GPU parallelism by processing all frames in one kernel launch.
+        
+        Args:
+            pil_frames: list of PIL.Image.Image frames to encode
+            
+        Returns:
+            [N, H*W, C] tensor of vision features for each frame
+        """
+        with torch.inference_mode():
+            batch_tensor = self.image_processor.preprocess(
+                pil_frames, return_tensors="pt"
+            )["pixel_values"].to(dtype=self.model.dtype, device=self.device)
+            batch_features = self.vision_tower(batch_tensor)  # [N, H*W, C]
+            return batch_features
+
+    def get_anomaly_score_from_logits(
+        self,
+        memory_manager: MemoryManager,
+        question: str,
+        current_time: float,
+        sampled_count: int,
+        video_height: int,
+        video_width: int,
+        rt_anomaly_tokens: torch.Tensor = None,
+    ) -> float:
+        """
+        Run LLM inference using accumulated memory to get Yes/No anomaly score.
+        
+        Args:
+            rt_anomaly_tokens: Optional [N, H*W, C] real-time anomaly frame features.
+                              When provided, replaces Now in the memory sequence.
+        """
+        with torch.inference_mode():
+            memory_tokens = memory_manager.get_memory_tokens(
+                rt_anomaly_tokens=rt_anomaly_tokens
+            )
+            visual_features = self.mm_projector.mlp(memory_tokens)
+
+        # Build prompt
+        conv = conv_templates[self.conv_template].copy()
+        time_msg = self._generate_time_msg(current_time, sampled_count)
+        full_question = DEFAULT_IMAGE_TOKEN + "\n" + time_msg + question
+        conv.append_message(conv.roles[0], full_question)
+        conv.append_message(conv.roles[1], None)
+        prompt = conv.get_prompt()
+
+        input_ids = tokenizer_image_token(
+            prompt, self.tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt"
+        ).unsqueeze(0).to(self.device)
+        attention_mask = input_ids.ne(
+            self.tokenizer.pad_token_id).long().to(self.device)
+
+        with torch.inference_mode():
+            dummy_images = [torch.zeros(
+                1, 3, video_height, video_width,
+                dtype=self.model.dtype, device=self.device
+            )]
+            image_sizes = [(video_height, video_width)]
+
+            (_, position_ids, attention_mask_prepared, _, inputs_embeds, _) = \
+                self.model.prepare_inputs_labels_for_LLM(
+                    input_ids, None, attention_mask,
+                    None, None, dummy_images,
+                    [visual_features], ["video"],
+                    image_sizes=image_sizes,
+            )
+
+            outputs = self.model.model(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask_prepared,
+                position_ids=position_ids,
+                use_cache=False,
+                return_dict=True,
+            )
+
+            last_hidden = outputs.last_hidden_state[:, -1:, :]
+            last_logits = self.model.lm_head(last_hidden)[0, -1, :]
+            pos_logit = last_logits[self.positive_token_id].item()
+            neg_logit = last_logits[self.negative_token_id].item()
+            logits_pair = torch.tensor([pos_logit, neg_logit])
+            probs = torch.softmax(logits_pair, dim=0)
+            return probs[0].item()
+
+    def get_anomaly_score_from_rating_logits(
+        self,
+        memory_manager: MemoryManager,
+        question: str,
+        current_time: float,
+        sampled_count: int,
+        video_height: int,
+        video_width: int,
+        rt_anomaly_tokens: torch.Tensor = None,
+    ) -> float:
+        """
+        Run LLM inference using accumulated memory to get anomaly score via 1-9 rating scale.
+
+        Instead of extracting Yes/No logits (poorly calibrated for SF which was not
+        trained on binary classification), this method extracts logits for digit tokens
+        "1" through "9" and computes a weighted average as the anomaly score.
+
+        Score = (E[rating] - 1) / 8, where E[rating] = sum(i * P(i)) for i=1..9
+        This maps the expected rating from [1, 9] to [0, 1].
+
+        Args:
+            rt_anomaly_tokens: Optional [N, H*W, C] real-time anomaly frame features.
+                              When provided, replaces Now in the memory sequence.
+        """
+        with torch.inference_mode():
+            memory_tokens = memory_manager.get_memory_tokens(
+                rt_anomaly_tokens=rt_anomaly_tokens
+            )
+            visual_features = self.mm_projector.mlp(memory_tokens)
+
+        # Build prompt (same as Yes/No method)
+        conv = conv_templates[self.conv_template].copy()
+        time_msg = self._generate_time_msg(current_time, sampled_count)
+        full_question = DEFAULT_IMAGE_TOKEN + "\n" + time_msg + question
+        conv.append_message(conv.roles[0], full_question)
+        conv.append_message(conv.roles[1], None)
+        prompt = conv.get_prompt()
+
+        input_ids = tokenizer_image_token(
+            prompt, self.tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt"
+        ).unsqueeze(0).to(self.device)
+        attention_mask = input_ids.ne(
+            self.tokenizer.pad_token_id).long().to(self.device)
+
+        with torch.inference_mode():
+            dummy_images = [torch.zeros(
+                1, 3, video_height, video_width,
+                dtype=self.model.dtype, device=self.device
+            )]
+            image_sizes = [(video_height, video_width)]
+
+            (_, position_ids, attention_mask_prepared, _, inputs_embeds, _) = \
+                self.model.prepare_inputs_labels_for_LLM(
+                    input_ids, None, attention_mask,
+                    None, None, dummy_images,
+                    [visual_features], ["video"],
+                    image_sizes=image_sizes,
+            )
+
+            outputs = self.model.model(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask_prepared,
+                position_ids=position_ids,
+                use_cache=False,
+                return_dict=True,
+            )
+
+            last_hidden = outputs.last_hidden_state[:, -1:, :]
+            last_logits = self.model.lm_head(last_hidden)[0, -1, :]
+
+            # Extract logits for digit tokens "1" through "9"
+            digit_logits = []
+            for digit in range(1, 10):
+                token_id = self.digit_token_ids[digit]
+                digit_logits.append(last_logits[token_id].float())
+
+            digit_logits = torch.stack(digit_logits)  # shape: [9]
+            digit_probs = torch.softmax(digit_logits, dim=0)  # shape: [9]
+
+            # Weighted average: E[rating] = sum(i * P(i)) for i=1..9
+            ratings = torch.arange(
+                1, 10, dtype=torch.float32, device=digit_probs.device)
+            expected_rating = (ratings * digit_probs).sum().item()
+
+            # Normalize to [0, 1]: (E - 1) / 8
+            score = (expected_rating - 1.0) / 8.0
+            return max(0.0, min(1.0, score))  # clamp to [0, 1]
+
+    def generate_text(
+        self,
+        memory_manager: MemoryManager,
+        question: str,
+        current_time: float,
+        sampled_count: int,
+        video_height: int,
+        video_width: int,
+        max_new_tokens: int = 128,
+        temperature: float = 0.0,
+        rt_anomaly_tokens: torch.Tensor = None,
+    ) -> str:
+        """
+        Run LLM text generation using accumulated memory.
+        Used for detailed reasoning output.
+        
+        Args:
+            rt_anomaly_tokens: Optional [N, H*W, C] real-time anomaly frame features.
+                              When provided, replaces Now in the memory sequence.
+        """
+        with torch.inference_mode():
+            memory_tokens = memory_manager.get_memory_tokens(
+                rt_anomaly_tokens=rt_anomaly_tokens
+            )
+            visual_features = self.mm_projector.mlp(memory_tokens)
+
+        conv = conv_templates[self.conv_template].copy()
+        time_msg = self._generate_time_msg(current_time, sampled_count)
+        full_question = DEFAULT_IMAGE_TOKEN + "\n" + time_msg + question
+        conv.append_message(conv.roles[0], full_question)
+        conv.append_message(conv.roles[1], None)
+        prompt = conv.get_prompt()
+
+        input_ids = tokenizer_image_token(
+            prompt, self.tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt"
+        ).unsqueeze(0).to(self.device)
+        attention_mask = input_ids.ne(
+            self.tokenizer.pad_token_id).long().to(self.device)
+
+        stop_str = conv.sep if conv.sep_style != SeparatorStyle.TWO else conv.sep2
+        stopping_criteria = KeywordsStoppingCriteria(
+            [stop_str], self.tokenizer, input_ids)
+
+        with torch.inference_mode():
+            dummy_images = [torch.zeros(
+                1, 3, video_height, video_width,
+                dtype=self.model.dtype, device=self.device
+            )]
+            image_sizes = [(video_height, video_width)]
+
+            (_, position_ids, attention_mask_prepared, _, inputs_embeds, _) = \
+                self.model.prepare_inputs_labels_for_LLM(
+                    input_ids, None, attention_mask,
+                    None, None, dummy_images,
+                    [visual_features], ["video"],
+                    image_sizes=image_sizes,
+            )
+
+            output_ids = super(type(self.model), self.model).generate(
+                position_ids=position_ids,
+                attention_mask=attention_mask_prepared,
+                inputs_embeds=inputs_embeds,
+                do_sample=False if temperature == 0 else True,
+                temperature=temperature if temperature > 0 else None,
+                max_new_tokens=max_new_tokens,
+                use_cache=True,
+                stopping_criteria=[stopping_criteria],
+            )
+
+        full_output = self.tokenizer.decode(
+            output_ids[0], skip_special_tokens=True).strip()
+        assistant_start = full_output.rfind(conv.roles[1])
+        if assistant_start != -1:
+            response = full_output[assistant_start +
+                                   len(conv.roles[1]):].strip()
+        else:
+            response = full_output
+        if response.endswith(stop_str):
+            response = response[:-len(stop_str)].strip()
+        return response
+
+    def get_anomaly_score_from_cot_generation(
+        self,
+        memory_manager: MemoryManager,
+        question: str,
+        current_time: float,
+        sampled_count: int,
+        video_height: int,
+        video_width: int,
+        max_new_tokens: int = 512,
+        rt_anomaly_tokens: torch.Tensor = None,
+    ) -> tuple:
+        """
+        Deep reasoning CoT scoring: generate structured analysis then extract Yes/No logits.
+
+        Unlike get_anomaly_score_from_logits() which extracts logits at the last prompt token
+        (no generation), this method actually generates the full Chain-of-Thought reasoning
+        text ([Perception] → [Action Check] → [Causal Cognition] → [Verdict]) and then
+        extracts calibrated Yes/No probabilities from the generation logits at the
+        [Confirmed Anomaly] position.
+
+        This trades speed for accuracy — the model must complete its full reasoning chain
+        before committing to a binary decision, which significantly improves discrimination
+        quality for a training-free (zero-shot) reasoning module.
+
+        Args:
+            memory_manager: MemoryManager with accumulated visual memory
+            question: Formatted CoT prompt (already filled with score_pct and anomaly_context)
+            current_time: Current timestamp in seconds
+            sampled_count: Number of frames sampled so far
+            video_height, video_width: Video resolution for dummy image
+            max_new_tokens: Maximum generation length (default 512 for full CoT reasoning)
+            rt_anomaly_tokens: Optional [N, H*W, C] real-time anomaly frame features
+
+        Returns:
+            tuple of (anomaly_score: float, reasoning_text: str)
+            - anomaly_score: P(Yes) from softmax over Yes/No logits at the verdict position
+            - reasoning_text: Full generated CoT text for logging/debugging
+        """
+        with torch.inference_mode():
+            memory_tokens = memory_manager.get_memory_tokens(
+                rt_anomaly_tokens=rt_anomaly_tokens
+            )
+            visual_features = self.mm_projector.mlp(memory_tokens)
+
+        # Build prompt (same structure as other methods)
+        conv = conv_templates[self.conv_template].copy()
+        time_msg = self._generate_time_msg(current_time, sampled_count)
+        full_question = DEFAULT_IMAGE_TOKEN + "\n" + time_msg + question
+        conv.append_message(conv.roles[0], full_question)
+        conv.append_message(conv.roles[1], None)
+        prompt = conv.get_prompt()
+
+        input_ids = tokenizer_image_token(
+            prompt, self.tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt"
+        ).unsqueeze(0).to(self.device)
+        attention_mask = input_ids.ne(
+            self.tokenizer.pad_token_id).long().to(self.device)
+
+        stop_str = conv.sep if conv.sep_style != SeparatorStyle.TWO else conv.sep2
+        stopping_criteria = KeywordsStoppingCriteria(
+            [stop_str], self.tokenizer, input_ids)
+
+        with torch.inference_mode():
+            dummy_images = [torch.zeros(
+                1, 3, video_height, video_width,
+                dtype=self.model.dtype, device=self.device
+            )]
+            image_sizes = [(video_height, video_width)]
+
+            (_, position_ids, attention_mask_prepared, _, inputs_embeds, _) = \
+                self.model.prepare_inputs_labels_for_LLM(
+                    input_ids, None, attention_mask,
+                    None, None, dummy_images,
+                    [visual_features], ["video"],
+                    image_sizes=image_sizes,
+            )
+
+            # Generate with output_scores=True to capture per-step logits
+            outputs = super(type(self.model), self.model).generate(
+                position_ids=position_ids,
+                attention_mask=attention_mask_prepared,
+                inputs_embeds=inputs_embeds,
+                do_sample=False,
+                max_new_tokens=max_new_tokens,
+                use_cache=True,
+                stopping_criteria=[stopping_criteria],
+                output_scores=True,
+                return_dict_in_generate=True,
+            )
+
+        # ---- Decode generated text ----
+        generated_ids = outputs.sequences[0]
+        scores = outputs.scores  # tuple of [1, vocab_size] per step
+        num_generated = len(scores)
+
+        full_output = self.tokenizer.decode(
+            generated_ids, skip_special_tokens=True).strip()
+
+        # Extract assistant response
+        assistant_start = full_output.rfind(conv.roles[1])
+        if assistant_start != -1:
+            reasoning_text = full_output[assistant_start +
+                                         len(conv.roles[1]):].strip()
+        else:
+            reasoning_text = full_output
+        if reasoning_text.endswith(stop_str):
+            reasoning_text = reasoning_text[:-len(stop_str)].strip()
+
+        # ---- Extract Yes/No probability from generation logits ----
+        # Strategy: scan generated tokens backward to find Yes/No at or after
+        # the [Confirmed Anomaly] tag, then extract calibrated softmax score.
+        gen_ids = outputs.sequences[0, -num_generated:]  # only generated tokens
+
+        # Collect all Yes/No token variants for matching
+        yes_ids = {self.positive_token_id, self.positive_lower_token_id}
+        no_ids = {self.negative_token_id, self.negative_lower_token_id}
+        yes_no_ids = yes_ids | no_ids
+        # Remove None entries (if tokenizer doesn't have a variant)
+        yes_no_ids.discard(None)
+        yes_ids.discard(None)
+        no_ids.discard(None)
+
+        anomaly_score = None
+
+        # Primary: search backward for the last Yes/No token in generated sequence
+        for i in range(num_generated - 1, -1, -1):
+            token_id = gen_ids[i].item()
+            if token_id in yes_no_ids:
+                # Found a Yes/No token — extract logits at this generation step
+                step_logits = scores[i][0]  # [vocab_size]
+
+                # Aggregate logits across capitalization variants
+                pos_logit = max(
+                    step_logits[self.positive_token_id].float()
+                    if self.positive_token_id is not None else torch.tensor(-float('inf')),
+                    step_logits[self.positive_lower_token_id].float()
+                    if self.positive_lower_token_id is not None else torch.tensor(-float('inf')),
+                )
+                neg_logit = max(
+                    step_logits[self.negative_token_id].float()
+                    if self.negative_token_id is not None else torch.tensor(-float('inf')),
+                    step_logits[self.negative_lower_token_id].float()
+                    if self.negative_lower_token_id is not None else torch.tensor(-float('inf')),
+                )
+
+                logits_pair = torch.tensor([pos_logit, neg_logit])
+                probs = torch.softmax(logits_pair, dim=0)
+                anomaly_score = probs[0].item()
+                break
+
+        # Fallback: if no Yes/No token found in generation, parse text
+        if anomaly_score is None:
+            # logging.warning(
+            #     "[CoT] No Yes/No token found in generation. Falling back to text parsing.")
+            lower_text = reasoning_text.lower()
+            if "[confirmed anomaly]:" in lower_text:
+                verdict_part = lower_text.split("[confirmed anomaly]:")[-1].strip()
+                if verdict_part.startswith("yes"):
+                    anomaly_score = 0.85
+                elif verdict_part.startswith("no"):
+                    anomaly_score = 0.15
+            # Check last 30 chars for yes/no
+            if anomaly_score is None:
+                tail = lower_text[-30:] if len(lower_text) >= 30 else lower_text
+                if "yes" in tail:
+                    anomaly_score = 0.7
+                elif "no" in tail:
+                    anomaly_score = 0.3
+                else:
+                    anomaly_score = 0.5
+                    logging.warning(
+                        "[CoT] Could not determine verdict from generated text. Using 0.5.")
+
+        # Free generation scores to reclaim GPU memory
+        del scores, outputs
+        torch.cuda.empty_cache()
+
+        return anomaly_score, reasoning_text
+
+    def _generate_time_msg(self, current_time: float, num_frames: int) -> str:
+        if self.time_msg_style == "short_online":
+            return f"\nThe video segment contains {num_frames} frames sampled from the past {current_time:.1f} seconds ago up to the present moment. "
+        elif self.time_msg_style == "short_online_v2":
+            return f"\nThe video contains {num_frames} frames sampled from the past {current_time:.1f} seconds ago (0.0s of the entire video) up to the present moment ({current_time:.1f}s of the entire video). "
+        elif self.time_msg_style == "simple":
+            return f"\nYou have watched {current_time:.1f} seconds of the video so far. "
+        elif self.time_msg_style == "none":
+            return ""
+        return ""
+
+
+# ===================== Combined Pipeline =====================
+
+class CombinedAnomalyDetector:
+    """
+    Combined PaliGemma (Detection) + StreamForest (Reasoning) pipeline.
+
+    Flow per video:
+        - Sample at 4 FPS
+        - Every 4 frames (1 sec): create last frame → PaliGemma detection score
+        - Every frame: feed last frame of each group into StreamForest memory
+        - If PaliGemma score > threshold → trigger StreamForest verification
+        - Final score depends on score_fusion strategy:
+            - "replace": SF score completely replaces PG score (original behavior)
+            - "weighted": α*PG + (1-α)*SF fixed weighting
+            - "adaptive": α scales with SF confidence (high SF → more SF weight)
+
+    The released VAD pipeline uses score-based triggering: PaliGemma's anomaly
+    confidence is embedded in the StreamForest verification prompt.
+    """
+
+    def __init__(
+        self,
+        paligemma_detector: PaliGemmaDetector,
+        streamforest_reasoner: StreamForestReasoner,
+        anomaly_threshold: float = 0.5,
+        trigger_mode: str = "score",
+        paligemma_prompt: str = "",
+        sf_prompt_template: str = "",  # Auto-selected prompt template
+        sf_prompt_style: str = "default",  # "default", "skeptical", "neutral", "hivau", "cot"
+        score_fusion: str = "replace",  # "replace", "weighted", "adaptive"
+        fusion_alpha: float = 0.5,  # weight for PG/SF in fusion (meaning depends on strategy)
+        sf_scoring_method: str = "binary",  # "binary" or "rating"
+        enable_memory_enhancement: bool = False,  # Anomaly Pool + APS (Anomaly-Protected SFTW)
+        enable_rt_anomaly: bool = False,  # RT-Anomaly dense 4-frame encoding (independent of Pool/APS)
+        pool_threshold: float = 0.6,  # Anomaly Pool insertion threshold
+        online_smooth_alpha: float = 0.5,  # EMA coefficient for online smoothing
+        online_smooth_beta: float = 0.80,  # Peak decay factor for online smoothing
+    ):
+        self.paligemma = paligemma_detector
+        self.streamforest = streamforest_reasoner
+        self.anomaly_threshold = anomaly_threshold
+        self.trigger_mode = trigger_mode
+        self.paligemma_prompt = paligemma_prompt
+        self.sf_prompt_template = sf_prompt_template
+        self.sf_prompt_style = sf_prompt_style
+        self.score_fusion = score_fusion
+        self.fusion_alpha = fusion_alpha
+        self.sf_scoring_method = sf_scoring_method
+        self.enable_memory_enhancement = enable_memory_enhancement
+        self.enable_rt_anomaly = enable_rt_anomaly
+        self.pool_threshold = pool_threshold
+        self.online_smoother = OnlineSmoother(alpha=online_smooth_alpha, beta=online_smooth_beta)
+
+    def _fuse_scores(self, pg_score: float, sf_score: float) -> float:
+        """Compute final score from PG and SF scores based on fusion strategy.
+
+        Strategies:
+            replace:  final = sf_score (original behavior)
+            weighted: final = α*pg + (1-α)*sf  (fixed α)
+            adaptive: α = sf_score (high SF confidence → trust SF more)
+        """
+        if self.score_fusion == "replace":
+            return sf_score
+        elif self.score_fusion == "weighted":
+            return self.fusion_alpha * pg_score + (1.0 - self.fusion_alpha) * sf_score
+        elif self.score_fusion == "adaptive":
+            alpha = sf_score
+            return (1 - alpha) * pg_score + alpha * sf_score
+        else:
+            return sf_score
+
+    def detect_video(
+        self,
+        video_path: str,
+        target_fps: int = 4,
+        query_interval: int = 4,
+        batch_size: int = 1,
+        verbose: bool = False,
+    ) -> dict:
+        """
+        Run combined detection on a single video.
+
+        Returns:
+            dict with frame_scores, query info, trigger stats, etc.
+        """
+        # Video info
+        validate_sampling(target_fps, query_interval)
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            raise ValueError(f"Cannot open video: {video_path}")
+        original_fps = cap.get(cv2.CAP_PROP_FPS)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap.release()
+
+        sample_interval = max(1, int(original_fps / target_fps))
+        num_sampled_frames = (
+            total_frames + sample_interval - 1) // sample_interval
+        num_queries = (num_sampled_frames +
+                       query_interval - 1) // query_interval
+
+        if verbose:
+            logging.info(f"Video: {video_path}")
+            logging.info(
+                f"  Original FPS: {original_fps:.1f}, Total frames: {total_frames}")
+            logging.info(
+                f"  Sample interval: {sample_interval}, Sampled: {num_sampled_frames}, Queries: {num_queries}")
+
+        # Open video and collect frame groups
+        cap = cv2.VideoCapture(video_path)
+
+        # Phase 1: Collect all frame groups for PaliGemma batch inference
+        #          AND encode last frame of each group for StreamForest memory (cache features)
+        query_frame_groups = []  # Each group: list of 4 PIL frames
+        query_frame_indices = []  # frame indices per query
+        cached_sf_features = []  # Pre-encoded StreamForest vision features per query
+
+        current_group_frames = []
+        current_group_indices = []
+        sampled_idx = 0
+
+        while sampled_idx < num_sampled_frames:
+            original_frame_idx = min(
+                sampled_idx * sample_interval, total_frames - 1)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, original_frame_idx)
+            ret, frame = cap.read()
+            if not ret:
+                sampled_idx += 1
+                continue
+
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            pil_frame = PIL.Image.fromarray(frame_rgb)
+
+            current_group_frames.append(pil_frame)
+            current_group_indices.append(original_frame_idx)
+
+            # Check if group is complete (query_interval frames)
+            if len(current_group_frames) == query_interval or sampled_idx == num_sampled_frames - 1:
+                query_frame_groups.append(current_group_frames)
+                query_frame_indices.append(current_group_indices)
+
+                # Encode the LAST frame for StreamForest memory (cache to avoid re-encoding)
+                last_frame = current_group_frames[-1]
+                # Keep the per-query cache on CPU. A long video can otherwise retain
+                # hundreds of MiB of vision features on a 24 GB GPU before reasoning
+                # even starts.
+                frame_features = self.streamforest.encode_frame(last_frame).cpu()
+                cached_sf_features.append(frame_features)
+
+                current_group_frames = []
+                current_group_indices = []
+
+            sampled_idx += 1
+
+        cap.release()
+
+        # Phase 2: PaliGemma batch detection (fast — all selected frames at once)
+        single_frame_images = [create_single_frame_image(frames, self.paligemma.image_size)
+                       for frames in query_frame_groups]
+
+        pg_infer_start = time.time()
+        paligemma_scores = []
+        for batch_start in range(0, len(single_frame_images), batch_size):
+            batch_end = min(batch_start + batch_size, len(single_frame_images))
+            batch_images = single_frame_images[batch_start:batch_end]
+            batch_scores = self.paligemma.batch_score_frames(
+                batch_images, self.paligemma_prompt)
+            paligemma_scores.extend(batch_scores)
+        pg_infer_total = time.time() - pg_infer_start
+        torch.cuda.empty_cache()
+
+        # Phase 3: Incremental StreamForest memory + triggered deep reasoning
+        # Build memory incrementally using cached features for proper temporal context
+        # When memory enhancement is enabled: on trigger, encode all 4 frames as RT-Anomaly
+        final_scores = []
+        trigger_count = 0
+        trigger_details = []
+
+        # Granular timing trackers for paper-quality performance analysis
+        timing = {
+            "pg_infer_total": pg_infer_total,           # Phase 2: PG batch inference total
+            "memory_update_times": [],       # Per-query: SFTW + event split + PEMF merge
+            "rt_anomaly_encode_times": [],   # Per-trigger: 4-frame batch vision encode
+            "sf_inference_times": [],        # Per-trigger: LLM forward (prompt build + generate)
+            "anomaly_pool_update_times": [],  # Per-trigger: pool token compression + eviction
+            "sf_trigger_total_times": [],    # Per-trigger: total (RT-Anomaly + SF + pool)
+        }
+
+        memory_manager = MemoryManager(
+            self.streamforest.vision_tower.config.hidden_size,
+            self.streamforest.vision_tower.config.num_attention_heads,
+            st_memory_windows=[1, 12],
+            st_memory_tokens=[729, 128],
+            event_split_window=4,
+            long_memory_tokens_per_frame=64,
+            long_memory_tokens_quota=2048,
+            anomaly_pool_max_size=8 if self.enable_memory_enhancement else 0,
+            anomaly_pool_tokens=128,
+            anomaly_pool_protect_recent=2,
+        )
+        sf_frame_count = 0
+
+        for query_idx, (pg_score, frame_group, frame_indices) in enumerate(
+            zip(paligemma_scores, query_frame_groups, query_frame_indices)
+        ):
+            sf_features = cached_sf_features[query_idx].to(
+                self.streamforest.device
+            )
+            cached_sf_features[query_idx] = None
+
+            # Always update SFTW memory with the last frame (maintains timeline continuity)
+            # When memory enhancement is enabled, use update_with_anomaly_score for APS protection:
+            # PG score is used as the anomaly signal for PEMF long-term memory protection
+            # (APS uses PG score to maintain training consistency — see design doc)
+            mem_update_start = time.time()
+            if self.enable_memory_enhancement:
+                memory_manager.update_with_anomaly_score(
+                    sf_features, anomaly_score=pg_score)
+            else:
+                memory_manager.update(sf_features)
+            timing["memory_update_times"].append(time.time() - mem_update_start)
+            sf_frame_count += 1
+
+            current_time = frame_indices[-1] / \
+                original_fps if original_fps > 0 else 0.0
+
+            # Separate trigger threshold (controls SF activation) from pool threshold
+            triggered = pg_score >= self.anomaly_threshold
+            pool_eligible = self.enable_memory_enhancement and pg_score >= self.pool_threshold
+
+            if triggered:
+                # Trigger StreamForest deep reasoning
+                trigger_count += 1
+                sf_trigger_start = time.time()
+
+                # === RT-Anomaly: Dense encode all 4 frames (controlled by enable_rt_anomaly) ===
+                rt_anomaly_tokens = None
+                if self.enable_rt_anomaly:
+                    # Batch encode all frames in one GPU forward pass for efficiency
+                    rt_encode_start = time.time()
+                    rt_anomaly_tokens = self.streamforest.encode_frames_batch(frame_group)  # [4, 729, C]
+                    timing["rt_anomaly_encode_times"].append(time.time() - rt_encode_start)
+
+                # Score-based PaliGemma context for StreamForest verification.
+                score_pct = int(round(pg_score * 100))
+                if self.sf_prompt_style in ("neutral", "hivau"):
+                    # Neutral/HIVAU prompts have no placeholders
+                    sf_prompt = self.sf_prompt_template
+                elif self.sf_prompt_style in ("skeptical", "cot") and self.enable_memory_enhancement:
+                    # Skeptical V3/V4 and CoT: {score_pct} and {anomaly_context} placeholders
+                    # anomaly_context provides text-based history from Anomaly Pool
+                    anomaly_ctx = memory_manager.get_anomaly_context()
+                    sf_prompt = self.sf_prompt_template.format(
+                        score_pct=score_pct,
+                        anomaly_context=anomaly_ctx["context_str"])
+                elif self.sf_prompt_style in ("skeptical", "cot"):
+                    # Without memory enhancement: empty anomaly_context
+                    sf_prompt = self.sf_prompt_template.format(
+                        score_pct=score_pct, anomaly_context="")
+                else:
+                    sf_prompt = self.sf_prompt_template.format(score_pct=score_pct)
+
+                # Get SF anomaly score using configured scoring method
+                # Enhanced: [PEMF][SFTW][RT-Anomaly(4×729)] + text-based anomaly context
+                # Baseline: [PEMF][SFTW][Now]
+                free_bytes, _ = torch.cuda.mem_get_info(self.streamforest.device)
+                if free_bytes < 512 * 1024 * 1024:
+                    # PaliGemma and the vision encoder leave reusable blocks in
+                    # separate allocator bins. Release only unused cached blocks
+                    # before the large LLM activation allocation.
+                    torch.cuda.empty_cache()
+                sf_infer_start = time.time()
+                cot_reasoning = ""
+                if self.sf_prompt_style == "cot":
+                    # CoT mode: generate full structured reasoning, then extract Yes/No logits
+                    # This is slower but more accurate — SF completes its reasoning chain
+                    # before committing to a binary decision.
+                    sf_score, cot_reasoning = self.streamforest.get_anomaly_score_from_cot_generation(
+                        memory_manager=memory_manager,
+                        question=sf_prompt,
+                        current_time=current_time,
+                        sampled_count=sf_frame_count,
+                        video_height=video_height,
+                        video_width=video_width,
+                        max_new_tokens=512,
+                        rt_anomaly_tokens=rt_anomaly_tokens,
+                    )
+                elif self.sf_scoring_method == "rating":
+                    sf_score = self.streamforest.get_anomaly_score_from_rating_logits(
+                        memory_manager=memory_manager,
+                        question=sf_prompt,
+                        current_time=current_time,
+                        sampled_count=sf_frame_count,
+                        video_height=video_height,
+                        video_width=video_width,
+                        rt_anomaly_tokens=rt_anomaly_tokens,
+                    )
+                else:
+                    sf_score = self.streamforest.get_anomaly_score_from_logits(
+                        memory_manager=memory_manager,
+                        question=sf_prompt,
+                        current_time=current_time,
+                        sampled_count=sf_frame_count,
+                        video_height=video_height,
+                        video_width=video_width,
+                        rt_anomaly_tokens=rt_anomaly_tokens,
+                    )
+                timing["sf_inference_times"].append(time.time() - sf_infer_start)
+
+                # Update Anomaly Pool moved below, after fused_score is computed
+
+                if rt_anomaly_tokens is not None:
+                    del rt_anomaly_tokens
+
+                # Apply score fusion strategy
+                fused_score = self._fuse_scores(pg_score, sf_score)
+                final_scores.append(fused_score)
+
+                # Update Anomaly Pool with fused_score (SF-verified, more accurate than raw PG)
+                # Pool visual tokens are included in get_memory_tokens() at [PEMF][SFTW][Pool][Now/RT].
+                # anomaly_pool_scores is used by get_anomaly_context() for V3/V4 prompt text.
+                # but the stored score benefits from SF verification via fused_score.
+                if pool_eligible:
+                    pool_update_start = time.time()
+                    memory_manager.update_anomaly_pool(
+                        sf_features,
+                        # fused_score
+                        pg_score
+                    )
+                    timing["anomaly_pool_update_times"].append(time.time() - pool_update_start)
+
+                # Record SF trigger total latency
+                timing["sf_trigger_total_times"].append(time.time() - sf_trigger_start)
+
+                trigger_details.append({
+                    "query_idx": query_idx,
+                    "paligemma_score": round(pg_score, 4),
+                    "streamforest_score": round(sf_score, 4),
+                    "fused_score": round(fused_score, 4),
+                    "triggered": True,
+                    # CoT reasoning text (only populated when sf_prompt_style="cot")
+                    "cot_reasoning": cot_reasoning[:500] if cot_reasoning else "",
+                })
+
+                if verbose:
+                    logging.info(
+                        f"  Q{query_idx}: PG={pg_score:.4f} -> SF={sf_score:.4f} -> fused={fused_score:.4f}"
+                    )
+            else:
+                # No trigger — use PaliGemma score directly
+                final_scores.append(pg_score)
+
+                # Anomaly Pool update for pool-eligible but non-triggered frames
+                # (when pool_threshold < trigger_threshold, e.g., pool=0.6, trigger=0.5)
+                # Uses raw PG score since no SF verification is available.
+                # This ensures Pool reflects the same gating as training (PG >= 0.6).
+                if pool_eligible:
+                    pool_update_start = time.time()
+                    memory_manager.update_anomaly_pool(
+                        sf_features,
+                        pg_score
+                    )
+                    timing["anomaly_pool_update_times"].append(time.time() - pool_update_start)
+
+                if verbose and query_idx % 20 == 0:
+                    logging.info(
+                        f"  Q{query_idx}: PG={pg_score:.4f} (no trigger)")
+
+            # Clear cache periodically
+            if query_idx % 30 == 0:
+                torch.cuda.empty_cache()
+            del sf_features
+
+        # Free cached features
+        del cached_sf_features
+
+        query_scores = np.array(final_scores)
+
+        # Online causal smoothing (EMA + Peak Hold) — strictly causal, O(1) per step
+        # Applied at query level (1 score per second) before expansion
+        self.online_smoother.reset()
+        online_smoothed_query = np.array(
+            [self.online_smoother.step(s) for s in final_scores]
+        )
+
+        # Expand to segment scores (one per sampled frame)
+        segment_scores = []
+        online_segment_scores = []
+        for i, (score, o_score) in enumerate(zip(query_scores, online_smoothed_query)):
+            start_idx = i * query_interval
+            end_idx = min((i + 1) * query_interval, num_sampled_frames)
+            n_expand = end_idx - start_idx
+            segment_scores.extend([score] * n_expand)
+            online_segment_scores.extend([o_score] * n_expand)
+        segment_scores = np.array(segment_scores[:num_sampled_frames])
+        online_segment_scores = np.array(online_segment_scores[:num_sampled_frames])
+
+        # Expand to frame scores (one per original frame)
+        frame_scores = []
+        online_frame_scores = []
+        for i, (score, o_score) in enumerate(zip(segment_scores, online_segment_scores)):
+            frame_scores.extend([score] * sample_interval)
+            online_frame_scores.extend([o_score] * sample_interval)
+        frame_scores = np.array(frame_scores[:total_frames])
+        online_frame_scores = np.array(online_frame_scores[:total_frames])
+
+        # Gaussian smoothing (post-hoc, non-causal — kept for backward compatibility)
+        if len(segment_scores) > 5:
+            smoothed_segment_scores = gaussian_smooth_1d(
+                segment_scores, sigma=3)
+        else:
+            smoothed_segment_scores = segment_scores.copy()
+
+        smoothed_frame_scores = []
+        for i, score in enumerate(smoothed_segment_scores):
+            smoothed_frame_scores.extend([score] * sample_interval)
+        smoothed_frame_scores = np.array(smoothed_frame_scores[:total_frames])
+
+        return {
+            "query_scores": query_scores.tolist(),
+            "paligemma_scores": paligemma_scores,
+            "query_frame_indices": query_frame_indices,
+            "segment_scores": segment_scores.tolist(),
+            "frame_scores": frame_scores.tolist(),
+            "smoothed_frame_scores": smoothed_frame_scores.tolist(),
+            "online_smoothed_frame_scores": online_frame_scores.tolist(),
+            "num_queries": len(query_scores),
+            "num_segments": len(segment_scores),
+            "total_frames": total_frames,
+            "trigger_count": trigger_count,
+            "trigger_details": trigger_details,
+            "timing": timing,
+        }
+
+
+# ===================== Main =====================
+
+def merge_rank_results(shard_dir, world_size):
+    """Concatenate frame predictions; metrics must be computed globally."""
+    parts = {name: [] for name in ("scores", "labels", "smoothed", "online_smoothed")}
+    video_results, failed_videos = {}, {}
+    totals = dict(total_queries=0, total_segments=0, total_triggers=0)
+    timing = {"pg_infer_total": 0.0}
+    rank_stats = []
+    for rank in range(world_size):
+        with np.load(os.path.join(shard_dir, f"rank-{rank}.npz")) as shard:
+            arrays = {name: shard[name] for name in parts}
+        if any(a.ndim != 1 for a in arrays.values()) or len({len(a) for a in arrays.values()}) != 1:
+            raise ValueError(f"Mismatched frame arrays in rank {rank}")
+        if any(not np.isfinite(a).all() for a in arrays.values()):
+            raise ValueError(f"Nonfinite frame predictions in rank {rank}")
+        for name, value in arrays.items():
+            parts[name].append(value)
+        with open(os.path.join(shard_dir, f"rank-{rank}.json")) as f:
+            metadata = json.load(f)
+        overlap = video_results.keys() & metadata["video_results"].keys()
+        if overlap:
+            raise ValueError(f"Videos processed by multiple ranks: {sorted(overlap)}")
+        video_results.update(metadata["video_results"])
+        failed_videos.update(metadata["failed_videos"])
+        for name in totals:
+            totals[name] += metadata[name]
+        for name, value in metadata["timing"].items():
+            if name == "pg_infer_total":
+                timing[name] += value
+            else:
+                timing.setdefault(name, []).extend(value)
+        rank_stats.append(metadata["rank_stats"])
+    return ({name: np.concatenate(values) for name, values in parts.items()},
+            video_results, totals, timing, rank_stats, failed_videos)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Combined PaliGemma + StreamForest VAD Evaluation")
+
+    # PaliGemma parameters
+    parser.add_argument("--paligemma-model-path", type=str, required=True,
+                        help="Path to base PaliGemma2 model")
+    parser.add_argument("--paligemma-lora-path", type=str, default=None,
+                        help="Path to PaliGemma LoRA adapter")
+    parser.add_argument("--paligemma-attn", type=str, default="eager",
+                        choices=["eager", "sdpa", "flash_attention_2"])
+
+    # PaliGemma 384x384 StreamForest vision encoder support
+    parser.add_argument("--paligemma-image-size", type=int, default=384, choices=[384],
+                        help="PaliGemma input image size: 448 (original) or 384 (StreamForest)")
+    parser.add_argument("--paligemma-streamforest-weights", type=str, default=None,
+                        help="Path to StreamForest vision encoder weights (.safetensors). Required when --paligemma-image-size=384")
+    parser.add_argument("--paligemma-vision-feature-layer", type=int, default=-2,
+                        help="Vision encoder layer for feature extraction (-1=last, -2=second-to-last for StreamForest)")
+
+    # StreamForest parameters
+    parser.add_argument("--streamforest-model-path", type=str, required=True,
+                        help="Path to StreamForest model checkpoint")
+    parser.add_argument("--streamforest-model-base", type=str, default=None,
+                        help="Path to StreamForest base model (for LoRA)")
+    parser.add_argument("--streamforest-conv-template",
+                        type=str, default="qwen_2")
+    parser.add_argument("--streamforest-time-msg", type=str, default="short_online_v2",
+                        choices=["short_online", "short_online_v2", "simple", "none"])
+    parser.add_argument("--streamforest-quantization", type=str, default="none",
+                        choices=["none", "4bit", "8bit"],
+                        help="StreamForest quantization mode. Default 'none' keeps the original bf16 weights.")
+
+    # Combined pipeline parameters
+    parser.add_argument("--anomaly-threshold", type=float, default=0.5,
+                        help="PaliGemma score threshold to trigger StreamForest (default: 0.5)")
+    parser.add_argument("--trigger-mode", type=str, default="score",
+                        choices=["score"],
+                        help="Trigger mode used by the current ReactVAU VAD evaluation")
+    parser.add_argument("--sf-scoring-method", type=str, default="binary",
+                        choices=["binary"],
+                        help="SF scoring method used by the current ReactVAU VAD evaluation")
+    parser.add_argument("--sf-prompt-style", type=str, default="skeptical",
+                        choices=["skeptical"],
+                        help="SF prompt style used by the current ReactVAU VAD evaluation")
+    parser.add_argument("--score-fusion", type=str, default="adaptive",
+                        choices=["replace", "weighted", "adaptive"],
+                        help="Score fusion strategy: "
+                             "'replace' (SF only), "
+                             "'weighted' (alpha*PG + (1-alpha)*SF), "
+                             "'adaptive' (alpha=SF_score, high SF → trust SF more)")
+    parser.add_argument("--fusion-alpha", type=float, default=0.30,
+                        help="Fusion weight α for 'weighted' strategy: PG weight (final = α*PG + (1-α)*SF)")
+
+    # Memory enhancement parameters
+    parser.add_argument("--enable-memory-enhancement", action="store_true", default=False,
+                        help="Enable Anomaly Pool + APS (Anomaly-Protected SFTW) memory mechanism")
+    parser.add_argument("--enable-rt-anomaly", action="store_true", default=False,
+                        help="Enable RT-Anomaly dense 4-frame encoding per trigger (independent of --enable-memory-enhancement)")
+    parser.add_argument("--pool-threshold", type=float, default=0.6,
+                        help="Anomaly Pool insertion threshold (must match training=0.6 for consistency). "
+                             "Separate from --anomaly-threshold which controls SF trigger.")
+
+    # Streaming parameters
+    parser.add_argument("--target-fps", type=int, default=4)
+    parser.add_argument("--query-interval", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=32,
+                        help="Batch size for PaliGemma inference")
+
+    # Data parameters
+    parser.add_argument("--dataset", type=str,
+                        choices=["ucf-crime", "xd-violence"], required=True)
+    parser.add_argument("--video-dir", type=str, required=True)
+    parser.add_argument("--anno-path", type=str, required=True)
+
+    # Online smoothing parameters
+    parser.add_argument("--online-smooth-alpha", type=float, default=0.35,
+                        help="EMA coefficient for causal online smoothing (0=no smooth, 1=no memory). Default 0.35.")
+    parser.add_argument("--online-smooth-beta", type=float, default=0.88,
+                        help="Peak decay factor for causal online smoothing (higher=slower decay). Default 0.88.")
+
+    # Output parameters
+    parser.add_argument("--output-path", type=str, default="detection_results_single_frame")
+    parser.add_argument("--save-video-scores", action="store_true")
+
+    # Test parameters
+    parser.add_argument("--test-mode", action="store_true")
+    parser.add_argument("--test-samples", type=int, default=5)
+    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--deterministic", action="store_true",
+                        help="Use deterministic CUDA operations for reproducible memory compression")
+
+    args = parser.parse_args()
+    validate_sampling(args.target_fps, args.query_interval)
+
+    rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    if not torch.cuda.is_available() or local_rank >= torch.cuda.device_count():
+        parser.error(f"Rank {rank} requires visible CUDA device {local_rank}; "
+                     f"found {torch.cuda.device_count()} visible GPU(s)")
+    torch.cuda.set_device(local_rank)
+    if args.deterministic:
+        # Must precede model loading / the first cuBLAS operation.
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+        torch.use_deterministic_algorithms(True)
+
+    # Validate 384 mode args
+    if args.paligemma_image_size == 384 and not args.paligemma_streamforest_weights:
+        parser.error(
+            "--paligemma-streamforest-weights is required when --paligemma-image-size is 384")
+
+    if world_size > 1:
+        # Only synchronize metadata; large frame arrays are merged through disk.
+        dist.init_process_group(backend="gloo", timeout=datetime.timedelta(hours=24))
+
+    # All ranks share one run directory, with a separate log for each rank.
+    run_timestamp = [datetime.datetime.now().strftime("%Y-%m-%d-%H-%M-%S-%f")
+                     if rank == 0 else None]
+    if world_size > 1:
+        dist.broadcast_object_list(run_timestamp, src=0)
+    now_str = run_timestamp[0]
+    output_dir = os.path.join(
+        args.output_path,
+        f"reactvau-{args.dataset}-{args.trigger_mode}-{args.score_fusion}-thresh{args.anomaly_threshold}-{now_str}"
+    )
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Setup logging
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        handlers=[
+            logging.FileHandler(os.path.join(
+                output_dir, "detection.log" if rank == 0 else f"detection_rank{rank}.log")),
+            logging.StreamHandler(),
+        ]
+    )
+
+    logging.info("=" * 70)
+    logging.info("ReactVAU Evaluation")
+    logging.info("=" * 70)
+    logging.info(f"Output directory: {output_dir}")
+    logging.info(f"Rank: {rank}/{world_size}, CUDA device: {local_rank}")
+    logging.info(f"Deterministic execution: {args.deterministic}")
+    logging.info(f"PaliGemma model: {args.paligemma_model_path}")
+    logging.info(f"PaliGemma LoRA:  {args.paligemma_lora_path or 'None'}")
+    logging.info(f"StreamForest model: {args.streamforest_model_path}")
+    logging.info(
+        f"StreamForest base:  {args.streamforest_model_base or 'None'}")
+    logging.info(f"StreamForest quantization: {args.streamforest_quantization}")
+    logging.info(f"Dataset: {args.dataset}")
+    logging.info(f"Trigger mode: {args.trigger_mode}")
+    logging.info(f"Score fusion: {args.score_fusion}" + (
+        f" (alpha={args.fusion_alpha})" if args.score_fusion == "weighted" else ""))
+    logging.info(f"SF scoring method: {args.sf_scoring_method}")
+    logging.info(f"Anomaly threshold: {args.anomaly_threshold}")
+    logging.info(
+        f"Target FPS: {args.target_fps}, Query interval: {args.query_interval}")
+    logging.info(f"PaliGemma batch size: {args.batch_size}")
+    logging.info(
+        f"PaliGemma image size: {args.paligemma_image_size}x{args.paligemma_image_size}")
+    if args.paligemma_streamforest_weights:
+        logging.info(
+            f"PaliGemma StreamForest weights: {args.paligemma_streamforest_weights}")
+        logging.info(
+            f"PaliGemma vision feature layer: {args.paligemma_vision_feature_layer}")
+
+    # PaliGemma prompt
+    pg_prompt = get_single_frame_prompt(add_special_tokens=False)
+    logging.info(f"PaliGemma prompt: '{pg_prompt}'")
+
+    # StreamForest prompt - auto-selected based on trigger_mode + sf_scoring_method + prompt_style
+    sf_prompt_template = get_sf_prompt(
+        args.trigger_mode, args.sf_scoring_method, args.sf_prompt_style)
+    logging.info(
+        f"SF prompt auto-selected for: trigger_mode={args.trigger_mode}, scoring={args.sf_scoring_method}, style={args.sf_prompt_style}")
+    logging.info(f"SF prompt preview: {sf_prompt_template[:200]}...")
+
+    # Load annotation from official anno.txt
+    logging.info(f"Loading annotation from {args.anno_path}")
+    annotations = load_anno_txt(args.anno_path, args.dataset,
+                                video_dir=args.video_dir)
+
+    video_keys = sorted(annotations.keys())
+    if args.test_mode:
+        random.seed(42)
+        video_keys = random.sample(video_keys, min(
+            args.test_samples, len(video_keys)))
+        logging.info(f"Test mode: using {len(video_keys)} samples")
+    logging.info(f"Total videos to process: {len(video_keys)}")
+    total_selected_videos = len(video_keys)
+    video_keys = video_keys[rank::world_size]
+    logging.info(f"Videos assigned to rank {rank}: {len(video_keys)}")
+
+    # Initialize models. On 24GB GPUs, load StreamForest first so the transient
+    # LoRA merge peak does not compete with PaliGemma already resident in VRAM.
+    logging.info("Initializing StreamForest reasoner...")
+    streamforest = StreamForestReasoner(
+        model_path=args.streamforest_model_path,
+        model_base=args.streamforest_model_base,
+        conv_template=args.streamforest_conv_template,
+        device=f"cuda:{local_rank}",
+        time_msg_style=args.streamforest_time_msg,
+        load_4bit=(args.streamforest_quantization == "4bit"),
+        load_8bit=(args.streamforest_quantization == "8bit"),
+    ) if video_keys else None
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        logging.info(
+            f"GPU memory after SF load: {torch.cuda.memory_allocated() / (1024 ** 2):.1f} MB allocated, "
+            f"{torch.cuda.memory_reserved() / (1024 ** 2):.1f} MB reserved")
+
+    logging.info("Initializing PaliGemma detector...")
+    paligemma = PaliGemmaDetector(
+        model_path=args.paligemma_model_path,
+        lora_path=args.paligemma_lora_path,
+        device=f"cuda:{local_rank}",
+        attn_implementation=args.paligemma_attn,
+        image_size=args.paligemma_image_size,
+        streamforest_weights_path=args.paligemma_streamforest_weights,
+        vision_feature_layer=args.paligemma_vision_feature_layer,
+    ) if video_keys else None
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        logging.info(
+            f"GPU memory after model load: {torch.cuda.memory_allocated() / (1024 ** 2):.1f} MB allocated, "
+            f"{torch.cuda.memory_reserved() / (1024 ** 2):.1f} MB reserved")
+
+    # Combined pipeline
+    detector = CombinedAnomalyDetector(
+        paligemma_detector=paligemma,
+        streamforest_reasoner=streamforest,
+        anomaly_threshold=args.anomaly_threshold,
+        trigger_mode=args.trigger_mode,
+        paligemma_prompt=pg_prompt,
+        sf_prompt_template=sf_prompt_template,
+        sf_prompt_style=args.sf_prompt_style,
+        score_fusion=args.score_fusion,
+        fusion_alpha=args.fusion_alpha,
+        sf_scoring_method=args.sf_scoring_method,
+        enable_memory_enhancement=args.enable_memory_enhancement,
+        enable_rt_anomaly=args.enable_rt_anomaly,
+        pool_threshold=args.pool_threshold,
+        online_smooth_alpha=args.online_smooth_alpha,
+        online_smooth_beta=args.online_smooth_beta,
+    ) if video_keys else None
+
+    logging.info(f"Memory enhancement (Pool+APS): {'ENABLED' if args.enable_memory_enhancement else 'DISABLED'}")
+    logging.info(f"RT-Anomaly dense encoding: {'ENABLED' if args.enable_rt_anomaly else 'DISABLED'}")
+    logging.info(f"Pool threshold: {args.pool_threshold} (training=0.6)")
+    logging.info(f"SF prompt style: {args.sf_prompt_style}")
+    logging.info(f"Online smoothing: alpha={args.online_smooth_alpha}, beta={args.online_smooth_beta}")
+
+    # Video path format
+    if args.dataset == "ucf-crime":
+        video_subdir = "videos/ucf-crime/videos/test/"
+    else:
+        video_subdir = "videos/xd-violence/videos/test/"
+    video_ext = ".mp4"
+
+    # Process videos
+    all_frame_scores = []
+    all_frame_labels = []
+    all_smoothed_scores = []
+    all_online_smoothed_scores = []
+    video_results = {}
+    failed_videos = {}
+
+    total_queries = 0
+    total_segments = 0
+    total_triggers = 0
+
+    # Aggregated timing data across all videos
+    agg_timing = {
+        "pg_infer_total": 0.0,
+        "memory_update_times": [],
+        "rt_anomaly_encode_times": [],
+        "sf_inference_times": [],
+        "anomaly_pool_update_times": [],
+        "sf_trigger_total_times": [],
+    }
+
+    if world_size > 1:
+        dist.barrier()
+    start_time = time.time()
+
+    pbar = tqdm(video_keys, desc=f"Rank {rank}: Processing videos", dynamic_ncols=True)
+    for video_key in pbar:
+        pbar.set_postfix({"video": video_key[:30]}, refresh=True)
+
+        anno = annotations[video_key]
+        video_name = anno["video_name"]
+
+        video_path = os.path.join(
+            args.video_dir, video_subdir, video_name + video_ext)
+
+        if not os.path.exists(video_path):
+            logging.warning(f"Video not found: {video_path}")
+            failed_videos[video_key] = f"Video not found: {video_path}"
+            continue
+
+        # Read native fps for GT label creation
+        cap = cv2.VideoCapture(video_path)
+        video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        cap.release()
+
+        try:
+            result = detector.detect_video(
+                video_path=video_path,
+                target_fps=args.target_fps,
+                query_interval=args.query_interval,
+                batch_size=args.batch_size,
+                verbose=args.verbose,
+            )
+
+            # Frame-level labels from official intervals
+            frame_labels = make_gt_labels_from_anno(anno, result["total_frames"], video_fps)
+
+            frame_scores = np.array(result["frame_scores"])
+            smoothed_scores = np.array(result["smoothed_frame_scores"])
+            online_smoothed_scores = np.array(result["online_smoothed_frame_scores"])
+
+            min_len = min(len(frame_scores), len(frame_labels))
+            frame_scores = frame_scores[:min_len]
+            smoothed_scores = smoothed_scores[:min_len]
+            online_smoothed_scores = online_smoothed_scores[:min_len]
+            frame_labels = frame_labels[:min_len]
+
+            all_frame_scores.extend(frame_scores.tolist())
+            all_smoothed_scores.extend(smoothed_scores.tolist())
+            all_online_smoothed_scores.extend(online_smoothed_scores.tolist())
+            all_frame_labels.extend(frame_labels.tolist())
+
+            total_queries += result["num_queries"]
+            total_segments += result["num_segments"]
+            total_triggers += result["trigger_count"]
+
+            # Aggregate timing data
+            vt = result.get("timing", {})
+            agg_timing["pg_infer_total"] += vt.get("pg_infer_total", 0.0)
+            agg_timing["memory_update_times"].extend(vt.get("memory_update_times", []))
+            agg_timing["rt_anomaly_encode_times"].extend(vt.get("rt_anomaly_encode_times", []))
+            agg_timing["sf_inference_times"].extend(vt.get("sf_inference_times", []))
+            agg_timing["anomaly_pool_update_times"].extend(vt.get("anomaly_pool_update_times", []))
+            agg_timing["sf_trigger_total_times"].extend(vt.get("sf_trigger_total_times", []))
+
+            video_results[video_key] = {
+                "video_name": video_name,
+                "num_queries": result["num_queries"],
+                "trigger_count": result["trigger_count"],
+                "query_scores": result["query_scores"],
+                "paligemma_scores": result["paligemma_scores"],
+                "n_frames": result["total_frames"],
+                "fps": video_fps,
+                "events_frames": anno["intervals_raw"],
+                # First 10 for logging
+                "trigger_details": result["trigger_details"][:10],
+            }
+
+        except Exception as e:
+            logging.error(f"Error processing {video_key}: {e}")
+            failed_videos[video_key] = str(e)
+            traceback.print_exc()
+
+    elapsed_time = time.time() - start_time
+    rank_stats = [{"rank": rank, "local_rank": local_rank,
+                   "assigned_video_keys": video_keys,
+                   "num_videos": len(video_results),
+                   "num_failed_videos": len(failed_videos),
+                   "elapsed_time_sec": elapsed_time,
+                   "peak_gpu_memory_allocated_mb": torch.cuda.max_memory_allocated() / (1024 ** 2)}]
+
+    if world_size > 1:
+        shard_dir = os.path.join(output_dir, "_shards")
+        os.makedirs(shard_dir, exist_ok=True)
+        np.savez(os.path.join(shard_dir, f"rank-{rank}.npz"),
+                 scores=np.asarray(all_frame_scores, dtype=np.float64),
+                 labels=np.asarray(all_frame_labels, dtype=np.uint8),
+                 smoothed=np.asarray(all_smoothed_scores, dtype=np.float64),
+                 online_smoothed=np.asarray(all_online_smoothed_scores, dtype=np.float64))
+        with open(os.path.join(shard_dir, f"rank-{rank}.json"), "w") as f:
+            json.dump({"video_results": video_results, "failed_videos": failed_videos,
+                       "total_queries": total_queries, "total_segments": total_segments,
+                       "total_triggers": total_triggers, "timing": agg_timing,
+                       "rank_stats": rank_stats[0]}, f)
+        logging.info(f"Rank {rank} finished {len(video_results)} videos; waiting for other ranks")
+        del all_frame_scores, all_frame_labels, all_smoothed_scores, all_online_smoothed_scores, video_results
+        dist.barrier()
+        dist.destroy_process_group()
+        if rank != 0:
+            return
+        arrays, video_results, totals, agg_timing, rank_stats, failed_videos = merge_rank_results(shard_dir, world_size)
+        all_frame_scores, all_frame_labels = arrays["scores"], arrays["labels"]
+        all_smoothed_scores, all_online_smoothed_scores = arrays["smoothed"], arrays["online_smoothed"]
+        total_queries, total_segments, total_triggers = (totals[name] for name in
+                                                       ("total_queries", "total_segments", "total_triggers"))
+        elapsed_time = max(stat["elapsed_time_sec"] for stat in rank_stats)
+        logging.info(f"Merged predictions from all {world_size} GPUs")
+
+    if not video_results:
+        raise RuntimeError(
+            "No videos were processed successfully; see the per-video errors above."
+        )
+
+    # Compute metrics
+    logging.info("\n" + "=" * 70)
+    logging.info("Computing metrics...")
+
+    if len(all_frame_scores) > 0 and len(all_frame_labels) > 0:
+        metrics_raw = compute_metrics(all_frame_scores, all_frame_labels)
+        logging.info(f"Raw Frame Scores:")
+        logging.info(f"  ROC-AUC: {metrics_raw['roc_auc']:.4f}")
+        logging.info(f"  PR-AUC:  {metrics_raw['pr_auc']:.4f}")
+        logging.info(f"  AP:      {metrics_raw['ap']:.4f}")
+
+        metrics_smoothed = compute_metrics(
+            all_smoothed_scores, all_frame_labels)
+        logging.info(f"\nSmoothed Frame Scores (Gaussian, non-causal):")
+        logging.info(f"  ROC-AUC: {metrics_smoothed['roc_auc']:.4f}")
+        logging.info(f"  PR-AUC:  {metrics_smoothed['pr_auc']:.4f}")
+        logging.info(f"  AP:      {metrics_smoothed['ap']:.4f}")
+
+        metrics_online = compute_metrics(
+            all_online_smoothed_scores, all_frame_labels)
+        logging.info(f"\nOnline Smoothed Frame Scores (EMA+PeakHold, causal):")
+        logging.info(f"  ROC-AUC: {metrics_online['roc_auc']:.4f}")
+        logging.info(f"  PR-AUC:  {metrics_online['pr_auc']:.4f}")
+        logging.info(f"  AP:      {metrics_online['ap']:.4f}")
+        logging.info(f"  Params:  alpha={args.online_smooth_alpha}, beta={args.online_smooth_beta}")
+
+        # Also compute PaliGemma-only metrics for comparison
+        pg_only_scores = []
+        for vk in video_results:
+            pg_scores = video_results[vk]["paligemma_scores"]
+            # Expand to frame level using stored n_frames and fps
+            n_fr = video_results[vk]["n_frames"]
+            orig_fps_v = video_results[vk]["fps"]
+            si = max(1, int(orig_fps_v / args.target_fps))
+            nsf = (n_fr + si - 1) // si
+            seg_sc = []
+            for i, sc in enumerate(pg_scores):
+                start_i = i * args.query_interval
+                end_i = min((i + 1) * args.query_interval, nsf)
+                seg_sc.extend([sc] * (end_i - start_i))
+            seg_sc = seg_sc[:nsf]
+            fr_sc = []
+            for sc in seg_sc:
+                fr_sc.extend([sc] * si)
+            fr_sc = fr_sc[:n_fr]
+            pg_only_scores.extend(fr_sc)
+
+        if len(pg_only_scores) == len(all_frame_labels):
+            metrics_pg_only = compute_metrics(pg_only_scores, all_frame_labels)
+            logging.info(f"\nPaliGemma-Only Scores (for comparison):")
+            logging.info(f"  ROC-AUC: {metrics_pg_only['roc_auc']:.4f}")
+            logging.info(f"  PR-AUC:  {metrics_pg_only['pr_auc']:.4f}")
+            logging.info(f"  AP:      {metrics_pg_only['ap']:.4f}")
+        else:
+            metrics_pg_only = {}
+            logging.info(
+                f"\nPaliGemma-Only: length mismatch ({len(pg_only_scores)} vs {len(all_frame_labels)}), skipping")
+    else:
+        logging.warning("No valid predictions to compute metrics")
+        metrics_raw = {}
+        metrics_smoothed = {}
+        metrics_online = {}
+        metrics_pg_only = {}
+
+    # Performance stats
+    logging.info(f"\n" + "=" * 70)
+    logging.info(f"Performance Statistics:")
+    logging.info(f"  Elapsed time: {elapsed_time:.1f}s")
+    logging.info(f"  Total videos processed: {len(video_results)}")
+    logging.info(f"  Total sampled frames: {total_segments}")
+    logging.info(f"  Total original frames: {len(all_frame_scores)}")
+    logging.info(f"  Total queries (PaliGemma): {total_queries}")
+    logging.info(f"  Total StreamForest triggers: {total_triggers}")
+    logging.info(f"  Trigger rate: {total_triggers / max(1, total_queries) * 100:.1f}%")
+
+    # Granular timing breakdown for paper writing
+    logging.info(f"\n  --- Timing Breakdown ---")
+
+    # PG inference (amortized per query from batch inference)
+    pg_total = agg_timing["pg_infer_total"]
+    pg_per_query = pg_total / max(1, total_queries) * 1000
+    logging.info(f"  [PG] Total inference time: {pg_total:.1f}s")
+    logging.info(f"  [PG] Avg per query: {pg_per_query:.1f}ms")
+
+    # Memory update (every query)
+    mem_times = np.array(agg_timing["memory_update_times"]) if agg_timing["memory_update_times"] else np.array([0.0])
+    logging.info(f"  [Memory] Avg update per query: {mem_times.mean() * 1000:.1f}ms")
+
+    # Normal query latency: PG (amortized) + memory update
+    normal_latency = pg_per_query + mem_times.mean() * 1000
+    logging.info(f"  [Normal Query] Avg latency (PG + memory): {normal_latency:.1f}ms")
+
+    # SF trigger timing (only when triggered)
+    if agg_timing["sf_trigger_total_times"]:
+        sf_total_times = np.array(agg_timing["sf_trigger_total_times"])
+        sf_infer_times = np.array(agg_timing["sf_inference_times"])
+        logging.info(f"  [SF] Avg total time per trigger: {sf_total_times.mean() * 1000:.1f}ms")
+        logging.info(f"  [SF] Avg inference (LLM) per trigger: {sf_infer_times.mean() * 1000:.1f}ms")
+
+        if agg_timing["rt_anomaly_encode_times"]:
+            rt_times = np.array(agg_timing["rt_anomaly_encode_times"])
+            logging.info(f"  [RT-Anomaly] Avg encode per trigger: {rt_times.mean() * 1000:.1f}ms")
+
+        if agg_timing["anomaly_pool_update_times"]:
+            pool_times = np.array(agg_timing["anomaly_pool_update_times"])
+            logging.info(f"  [AnomalyPool] Avg update per trigger: {pool_times.mean() * 1000:.1f}ms")
+
+        # Anomaly query latency: PG + memory + SF total
+        anomaly_latency = pg_per_query + mem_times.mean() * 1000 + sf_total_times.mean() * 1000
+        logging.info(f"  [Anomaly Query] Avg latency (PG + memory + SF): {anomaly_latency:.1f}ms")
+        logging.info(f"  [Speedup Ratio] Normal/Anomaly: {anomaly_latency / max(0.01, normal_latency):.1f}x slower")
+        
+
+    # Save results
+    summary = {
+        **input_metadata(),
+        "model": "combined_paligemma_streamforest",
+        "paligemma_model_path": args.paligemma_model_path,
+        "paligemma_lora_path": args.paligemma_lora_path,
+        "paligemma_image_size": args.paligemma_image_size,
+        "paligemma_streamforest_weights": args.paligemma_streamforest_weights,
+        "paligemma_vision_feature_layer": args.paligemma_vision_feature_layer,
+        "streamforest_model_path": args.streamforest_model_path,
+        "streamforest_model_base": args.streamforest_model_base,
+        "streamforest_quantization": args.streamforest_quantization,
+        "dataset": args.dataset,
+        "trigger_mode": args.trigger_mode,
+        "score_fusion": args.score_fusion,
+        "sf_scoring_method": args.sf_scoring_method,
+        "fusion_alpha": args.fusion_alpha if args.score_fusion == "weighted" else None,
+        "anomaly_threshold": args.anomaly_threshold,
+        "enable_memory_enhancement": args.enable_memory_enhancement,
+        "enable_rt_anomaly": args.enable_rt_anomaly,
+        "pool_threshold": args.pool_threshold,
+        "target_fps": args.target_fps,
+        "query_interval": args.query_interval,
+        "batch_size": args.batch_size,
+        "world_size": world_size,
+        "deterministic": args.deterministic,
+        "rank_stats": rank_stats,
+        "num_selected_videos": total_selected_videos,
+        "num_failed_videos": len(failed_videos),
+        "failed_videos": failed_videos,
+        "num_videos": len(video_results),
+        "total_queries": total_queries,
+        "total_triggers": total_triggers,
+        "trigger_rate_pct": round(total_triggers / max(1, total_queries) * 100, 2),
+        "total_segments": total_segments,
+        "total_frames": len(all_frame_scores),
+        "elapsed_time_sec": elapsed_time,
+        "timing": {
+            "pg_total_sec": round(agg_timing["pg_infer_total"], 3),
+            "pg_avg_per_query_ms": round(agg_timing["pg_infer_total"] / max(1, total_queries) * 1000, 1),
+            "memory_avg_per_query_ms": round(float(np.mean(agg_timing["memory_update_times"]) * 1000) if agg_timing["memory_update_times"] else 0, 1),
+            "normal_query_avg_ms": round(
+                agg_timing["pg_infer_total"] / max(1, total_queries) * 1000 +
+                (float(np.mean(agg_timing["memory_update_times"]) * 1000) if agg_timing["memory_update_times"] else 0), 1),
+            "sf_trigger_avg_ms": round(float(np.mean(agg_timing["sf_trigger_total_times"]) * 1000) if agg_timing["sf_trigger_total_times"] else 0, 1),
+            "sf_inference_avg_ms": round(float(np.mean(agg_timing["sf_inference_times"]) * 1000) if agg_timing["sf_inference_times"] else 0, 1),
+            "rt_anomaly_encode_avg_ms": round(float(np.mean(agg_timing["rt_anomaly_encode_times"]) * 1000) if agg_timing["rt_anomaly_encode_times"] else 0, 1),
+            "anomaly_pool_update_avg_ms": round(float(np.mean(agg_timing["anomaly_pool_update_times"]) * 1000) if agg_timing["anomaly_pool_update_times"] else 0, 1),
+        },
+        "metrics_raw": {k: v for k, v in metrics_raw.items() if k not in ["fpr", "tpr"]},
+        "metrics_smoothed": {k: v for k, v in metrics_smoothed.items() if k not in ["fpr", "tpr"]},
+        "metrics_online_smoothed": {k: v for k, v in metrics_online.items() if k not in ["fpr", "tpr"]} if metrics_online else {},
+        "online_smooth_alpha": args.online_smooth_alpha,
+        "online_smooth_beta": args.online_smooth_beta,
+        "metrics_pg_only": {k: v for k, v in metrics_pg_only.items() if k not in ["fpr", "tpr"]} if metrics_pg_only else {},
+        "paligemma_prompt": pg_prompt,
+        "sf_prompt_template": sf_prompt_template,
+        "timestamp": now_str,
+    }
+
+    with open(os.path.join(output_dir, "summary.json"), 'w') as f:
+        json.dump(summary, f, indent=2)
+
+    if args.save_video_scores:
+        with open(os.path.join(output_dir, "video_results.json"), 'w') as f:
+            json.dump(video_results, f, indent=2)
+
+    if world_size > 1:
+        shutil.rmtree(shard_dir)
+
+    logging.info(f"\nResults saved to {output_dir}")
+    logging.info("=" * 70)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()

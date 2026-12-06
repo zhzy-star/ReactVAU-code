@@ -178,6 +178,10 @@ class TrainingArguments(transformers.TrainingArguments):
     lora_dropout: float = 0.05
     lora_weight_path: str = ""
     lora_bias: str = "none"
+    save_trainable_non_lora_only: bool = field(
+        default=False,
+        metadata={"help": "Exclude frozen base weights from the final LoRA export for BF16 base-model evaluation."},
+    )
     mm_projector_lr: Optional[float] = None
     mm_vision_tower_lr: Optional[float] = None
     group_by_varlen: bool = field(default=False)
@@ -1610,7 +1614,9 @@ def train(attn_implementation=None):
 
     if training_args.lora_enable:
         state_dict = get_peft_state_maybe_zero_3(model.named_parameters(), training_args.lora_bias)
-        non_lora_state_dict = get_peft_state_non_lora_maybe_zero_3(model.named_parameters(), require_grad_only=False)
+        non_lora_state_dict = get_peft_state_non_lora_maybe_zero_3(
+            model.named_parameters(), require_grad_only=training_args.save_trainable_non_lora_only
+        )
         
         # Force include mm_projector weights (even if requires_grad=False)
         projector_state_dict = {}
