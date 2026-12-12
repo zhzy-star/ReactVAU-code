@@ -31,7 +31,9 @@ data
 vad_data
 scripts/train/finetune-hivau/hivau_minimal.json
 *sbatch
-ablation
+# Ablation sources are versioned; generated runs and machine paths are local.
+/ablation/runs/
+/ablation/config.local.sh
 baseline
 precomputed
 docs/bash_learning_guide_zh.md
