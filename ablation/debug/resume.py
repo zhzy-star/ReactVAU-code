@@ -44,9 +44,9 @@ def validate_protocol(run_dir, variant, checkpoint):
     metadata = json.loads((folder / "slow/memory_ablation.json").read_text())
     if metadata["specification"] != specification(variant) or Path(metadata["run_manifest"]).resolve() != manifest_path:
         raise ValueError("Checkpoint metadata differs from the original experiment")
-    for filename, expected in manifest["source_sha256"].items():
-        if digest(ROOT / filename) != expected:
-            raise ValueError(f"Original experiment source changed: {filename}")
+    from ablation.debug.runtime import validate_sources
+    validate_sources(manifest["source_sha256"],
+                     {filename: digest(ROOT / filename) for filename in manifest["source_sha256"]})
     config = manifest["config"]
     expected_command = training_command(config, variant, folder)
     if command[1:] != expected_command[1:]:

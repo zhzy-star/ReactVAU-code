@@ -10,6 +10,30 @@ import unittest
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_normal_environment_and_bounded_source_upgrade(self):
+        from ablation.debug.runtime import (DIAGNOSTIC_SOURCE_UPGRADE, training_environment,
+                                            validate_sources)
+        original = {"CUDA_LAUNCH_BLOCKING": "0", "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"}
+        enabled = training_environment(original)
+        self.assertEqual(enabled["CUDA_LAUNCH_BLOCKING"], "1")
+        self.assertEqual(enabled["ABLAT_CUDA_MEMORY_LOG"], "1")
+        self.assertEqual(original["CUDA_LAUNCH_BLOCKING"], "0")
+        disabled = training_environment(enabled, cuda_sync=False, memory_log=False)
+        self.assertEqual(disabled["CUDA_LAUNCH_BLOCKING"], "0")
+        self.assertEqual(disabled["ABLAT_CUDA_MEMORY_LOG"], "0")
+        before = {name: pair[0] for name, pair in DIAGNOSTIC_SOURCE_UPGRADE.items()}
+        after = {name: pair[1] for name, pair in DIAGNOSTIC_SOURCE_UPGRADE.items()}
+        from ablation.run import ROOT, digest
+        for name in after:
+            self.assertEqual(digest(ROOT / name), after[name], f"Update the pinned diagnostic upgrade for {name}")
+        before["llava/train/train.py"] = after["llava/train/train.py"] = "unchanged"
+        self.assertEqual(set(validate_sources(before, after)), set(DIAGNOSTIC_SOURCE_UPGRADE))
+        for name in after:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate_sources(before, dict(after, **{name: "unexpected-edit"}))
+        with self.assertRaises(ValueError):
+            validate_sources(before, dict(after, added="unexpected-file"))
+
     def test_sync_environment_is_explicit_and_preserves_other_settings(self):
         from ablation.debug.resume import diagnostic_environment
         original = {"CUDA_LAUNCH_BLOCKING": "0", "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"}
@@ -72,7 +96,10 @@ with torch.no_grad():
     reference = attention(hidden)[0]
 rng_before = torch.get_rng_state().clone()
 cuda_initialized_before = torch.cuda.is_initialized()
-diagnostics.install(directory)
+diagnostics.install()
+installed_trainer = training.LLaVATrainer
+diagnostics.install()
+assert training.LLaVATrainer is installed_trainer  # no duplicate wrappers
 with torch.no_grad():
     actual = attention(hidden)[0]
 torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -120,6 +147,24 @@ assert softmax_before[0]['cuda_memory'] == {'device': 'cpu'}
 phases = [r['phase'] for r in records if r['pid'] == os.getpid()]
 for phase in ['forward_begin', 'forward_end', 'backward_begin', 'backward_end', 'batch_end']:
     assert phase in phases, phase
+
+# Fresh runs must stay fresh; automatic and explicit resumes must keep the
+# selected checkpoint and expected step, without invoking model restoration here.
+from unittest.mock import patch
+parent = type(trainer).__mro__[1]
+checkpoint = Path(args.output_dir) / 'checkpoint-7'
+checkpoint.mkdir(parents=True)
+(checkpoint / 'trainer_state.json').write_text(json.dumps({'global_step': 7}))
+with patch.object(parent, 'train', return_value='trained') as train_call:
+    assert trainer.train() == 'trained'
+    assert trainer._diagnostic_expected_step == 0
+    assert trainer._diagnostic_checkpoint is None
+    train_call.assert_called_with(None)
+    trainer.train(resume_from_checkpoint=True)
+    assert trainer._diagnostic_expected_step == 7
+    train_call.assert_called_with(str(checkpoint))
+    trainer.train(resume_from_checkpoint=str(checkpoint))
+    train_call.assert_called_with(str(checkpoint))
 
 # Verify a runtime method wrapper leaves tensor values and RNG unchanged.
 class Identity:

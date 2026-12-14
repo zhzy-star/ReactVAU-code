@@ -21,6 +21,12 @@ def main():
                         help="Audit real distributed optimizer updates for smoke tests")
     args, training_args = parser.parse_known_args()
 
+    if os.environ.get("ABLAT_DIAGNOSTIC_DIR"):
+        from ablation.debug.diagnostics import event, install as install_diagnostics
+        event("worker_entry", cuda_launch_blocking=os.environ.get("CUDA_LAUNCH_BLOCKING"),
+              cuda_memory_logging=os.environ.get("ABLAT_CUDA_MEMORY_LOG") == "1")
+        install_diagnostics()
+
     from transformers import set_seed
     from ablation.memory import install, save_audit
 

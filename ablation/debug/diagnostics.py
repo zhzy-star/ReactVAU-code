@@ -14,6 +14,7 @@ SAMPLE_KEY = "_ablation_debug_samples"
 _process = None
 _fault_files = []  # Keep descriptors alive for faulthandler, including after fork.
 _context = {}
+_installed = False
 _memory_phases = {
     "train_begin", "batch_begin", "batch_end", "batch_exception",
     "forward_begin", "forward_end", "forward_exception", "backward_begin", "backward_end",
@@ -148,8 +149,11 @@ def install_softmax_memory_trace():
     functional.softmax = softmax
 
 
-def install(checkpoint):
-    """Install only in the diagnostic worker, before the original entry point."""
+def install(checkpoint=None):
+    """Trace fresh or resumed training; an explicit checkpoint forces restoration."""
+    global _installed
+    if _installed:
+        return
     import llava.train.train as training
     import llava.train.llava_trainer as trainer_module
     from llava.model.llava_arch import LlavaMetaForCausalLM
@@ -219,13 +223,13 @@ def install(checkpoint):
         return cls, audit
 
     memory.install = install_traced_memory
-    expected_step = json.loads((Path(checkpoint) / "trainer_state.json").read_text())["global_step"]
 
     class ResumeAudit(TrainerCallback):
         def __init__(self, trainer):
             self.trainer = trainer
 
         def on_train_begin(self, args, state, control, **kwargs):
+            expected_step = self.trainer._diagnostic_expected_step
             if state.global_step != expected_step:
                 raise RuntimeError(f"Expected resume step {expected_step}, got {state.global_step}")
             engine = self.trainer.deepspeed
@@ -235,7 +239,7 @@ def install(checkpoint):
             if scheduler.get("last_epoch") != expected_step:
                 raise RuntimeError(f"DeepSpeed did not restore scheduler step {expected_step}")
             _context.update(global_step=state.global_step, cuda_device=str(args.device))
-            event("train_begin", checkpoint=str(checkpoint), max_steps=state.max_steps,
+            event("train_begin", checkpoint=self.trainer._diagnostic_checkpoint, max_steps=state.max_steps,
                   deepspeed_global_steps=engine.global_steps, scheduler=scheduler)
 
         def on_step_end(self, args, state, control, **kwargs):
@@ -257,6 +261,8 @@ def install(checkpoint):
                     module._ablation_debug_name = name
             self.add_callback(ResumeAudit(self))
             self._diagnostic_microbatch = 0
+            self._diagnostic_expected_step = 0
+            self._diagnostic_checkpoint = None
             backward = self.accelerator.backward
 
             def traced_backward(*args, **kwargs):
@@ -268,8 +274,19 @@ def install(checkpoint):
             self.accelerator.backward = traced_backward
 
         def train(self, resume_from_checkpoint=None, *args, **kwargs):
-            event("resume_requested", checkpoint=str(checkpoint))
-            return super().train(str(checkpoint), *args, **kwargs)
+            selected = str(checkpoint) if checkpoint is not None else resume_from_checkpoint
+            if selected is True:
+                from transformers.trainer_utils import get_last_checkpoint
+                selected = get_last_checkpoint(self.args.output_dir)
+                if selected is None:
+                    raise ValueError("Requested resume but no checkpoint exists")
+            self._diagnostic_checkpoint = str(selected) if selected else None
+            self._diagnostic_expected_step = (
+                json.loads((Path(selected) / "trainer_state.json").read_text())["global_step"] if selected else 0
+            )
+            event("resume_requested", checkpoint=self._diagnostic_checkpoint,
+                  expected_step=self._diagnostic_expected_step)
+            return super().train(selected, *args, **kwargs)
 
         def _load_rng_state(self, checkpoint_path):
             result = super()._load_rng_state(checkpoint_path)
@@ -303,6 +320,7 @@ def install(checkpoint):
             return result
 
     training.LLaVATrainer = DiagnosticTrainer
-    event("diagnostics_installed", checkpoint=str(checkpoint),
+    _installed = True
+    event("diagnostics_installed", checkpoint=str(checkpoint) if checkpoint is not None else None,
           cuda_launch_blocking=os.environ.get("CUDA_LAUNCH_BLOCKING"),
           cuda_memory_logging=os.environ.get("ABLAT_CUDA_MEMORY_LOG") == "1")

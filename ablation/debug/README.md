@@ -1,5 +1,9 @@
 # 段错误诊断与指定 checkpoint 续训
 
+普通 `bash ablation/run.sh` 训练已默认接入同样的 CUDA 同步、显存及分 rank 诊断，
+支持从头训练和自动恢复最新 checkpoint；具体用法见 [普通入口说明](../README.md)。
+下面的独立入口继续用于**指定**某个 checkpoint 的续训，不会重复安装诊断包装。
+
 在仓库根目录、`tmux aaa` 的 shell 中运行：
 
 ```bash

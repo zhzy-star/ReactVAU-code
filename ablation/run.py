@@ -1,6 +1,6 @@
 """Run independent 4-GPU Slow training and single-frame VAD ablations.
 
-No smoke tests are launched. --dry-run only prints commands, without writes,
+Smoke tests require --smoke. --dry-run only prints commands, without writes,
 model imports, GPU checks, or validation of large input files.
 """
 
@@ -160,8 +160,12 @@ def training_command(config, variant, folder):
         # sampler fallback, and train.py seeds model construction beforehand.
         "mm_close_init": True, "mm_local_num_frames": 1, "seed": config["seed"],
     }
+    if config.get("smoke_test"):
+        options.update(logging_steps=1, report_to="none", save_steps=1)
     for key, value in options.items():
         command.extend([f"--{key}", str(value)])
+    if config.get("smoke_test"):
+        command.append("--ablation-smoke")
     return command
 
 
@@ -251,12 +255,21 @@ def main():
     parser.add_argument("--run-dir", type=Path, help="All artifacts stay under ablation/runs/")
     parser.add_argument("--resume", action="store_true", help="Explicitly resume the same training protocol")
     parser.add_argument("--dry-run", action="store_true", help="Print commands only; no smoke tests or writes")
+    parser.add_argument("--cuda-sync", action=argparse.BooleanOptionalAction, default=True,
+                        help="Synchronize training CUDA calls (default: enabled)")
+    parser.add_argument("--memory-log", action=argparse.BooleanOptionalAction, default=True,
+                        help="Record per-rank memory and SigLIP softmax diagnostics (default: enabled)")
+    parser.add_argument("--smoke", action="store_true",
+                        help="Explicit 4-GPU training smoke: 16 long videos, 2 optimizer steps, independent output")
     args = parser.parse_args()
+    if args.smoke and (args.stage != "train" or not args.cuda_sync or not args.memory_log):
+        parser.error("--smoke requires --stage train with CUDA sync and memory logs enabled")
     if len(set(args.variants)) != len(args.variants) or len(set(args.datasets)) != len(args.datasets):
         parser.error("Duplicate variants/datasets are not allowed")
     if args.stage in ("eval", "summarize") and args.run_dir is None:
         parser.error("--run-dir is required for eval/summarize")
-    run_dir = (args.run_dir or ROOT / "ablation/runs" / timestamp()).resolve()
+    run_dir = (args.run_dir or ROOT / "ablation/runs" /
+               (f"smoke_run_{timestamp()}" if args.smoke else timestamp())).resolve()
     if not run_dir.is_relative_to((ROOT / "ablation/runs").resolve()):
         parser.error("--run-dir must be inside ablation/runs/")
     if args.stage == "summarize":
@@ -268,13 +281,21 @@ def main():
         from ablation.summarize import collect
         collect(run_dir)
         return
+    from ablation.debug.runtime import execute_training, training_environment, validate_sources
+    if args.stage in ("all", "train"):
+        os.environ.update(training_environment(os.environ, args.cuda_sync, args.memory_log))
     config = configuration()
+    original_config = dict(config)
+    if args.smoke:
+        config.update(train_json=str(run_dir / "fixtures/train_samples.json"), max_steps=2, smoke_test=True)
     training = args.stage in ("all", "train")
     attempt = timestamp()
     if args.dry_run:
         if config["nproc"] != 4:
             parser.error("NPROC_PER_NODE must be 4")
-        print(json.dumps({"run_dir": str(run_dir), "config": config}, indent=2))
+        print(json.dumps({"run_dir": str(run_dir), "config": config,
+                          "training_runtime": {"cuda_sync": args.cuda_sync,
+                                               "memory_log": args.memory_log}}, indent=2))
         for variant in args.variants:
             folder = run_dir / variant
             if training:
@@ -285,6 +306,13 @@ def main():
         return
     if training and run_dir.exists() and not args.resume:
         parser.error("Run directory already exists; use a fresh directory or explicit --resume")
+    if args.smoke:
+        if (run_dir / "run_manifest.json").exists():
+            previous = json.loads((run_dir / "run_manifest.json").read_text())
+            if not previous["config"].get("smoke_test"):
+                parser.error("--smoke cannot reuse a formal experiment directory")
+        from ablation.debug.smoke import prepare_training
+        prepare_training(original_config, run_dir)
     source_files = sorted((ROOT / "ablation").glob("*.py")) + sorted((ROOT / "ablation").glob("*.sh"))
     source_files += [ROOT / p for p in (
         "llava/train/train.py", "llava/model/llava_arch.py", "llava/model/multimodal_projector/memory_manager.py",
@@ -293,10 +321,14 @@ def main():
     )]
     hashes = {str(path.relative_to(ROOT)): digest(path) for path in source_files if path.name != "config.local.sh"}
     manifest_path = run_dir / "run_manifest.json"
+    source_upgrade = []
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())
-        if manifest["config"] != config or manifest["source_sha256"] != hashes:
-            raise ValueError("Configuration/source changed; use the original configuration or a new run directory")
+        if manifest["config"] != config:
+            raise ValueError("Configuration changed; use the original configuration or a new run directory")
+        source_upgrade = validate_sources(manifest["source_sha256"], hashes)
+        if source_upgrade:
+            print(f"Applying recorded diagnostic source upgrade: {source_upgrade}; original manifest preserved", flush=True)
     elif not training:
         raise FileNotFoundError(manifest_path)
     coverage = preflight(config, training, args.datasets if args.stage != "train" else [])
@@ -318,6 +350,8 @@ def main():
         metadata = {"specification": specification(variant), "fast_adapter": config["fast_adapter"],
                     "pg_cache": config["pg_cache"], "slow_base": config["slow_base"], "seed": config["seed"],
                     "run_manifest": str(manifest_path)}
+        if args.smoke:
+            metadata["smoke_test"] = True
         if training:
             metadata_path = slow / "memory_ablation.json"
             if metadata_path.exists() and json.loads(metadata_path.read_text()) != metadata:
@@ -335,12 +369,16 @@ def main():
             if not complete.exists():
                 command = training_command(config, variant, folder)
                 write_json(folder / "train_command.json", command)
-                execute(command, folder / "logs/train.log", env)
+                execute_training(command, folder, env, attempt, source_upgrade)
                 validate_checkpoint(slow)
                 write_json(complete, {"completed_utc": timestamp(), **metadata})
             else:
                 validate_checkpoint(slow)
                 print(f"Skipping completed training: {variant}", flush=True)
+            if args.smoke:
+                from ablation.debug.smoke import check_training
+                result = check_training(folder, variant)
+                write_json(run_dir / f"smoke_{variant}.json", result)
         if args.stage in ("all", "eval"):
             validate_checkpoint(slow)
             if json.loads((slow / "memory_ablation.json").read_text()) != metadata:
@@ -354,6 +392,12 @@ def main():
     if args.stage in ("all", "eval"):
         from ablation.summarize import collect
         collect(run_dir)
+    if args.smoke:
+        write_json(run_dir / "smoke_report.json", {
+            "status": "passed", "purpose": "smoke_only_not_benchmark", "entrypoint": "ablation/run.sh",
+            "variants": {variant: json.loads((run_dir / f"smoke_{variant}.json").read_text())
+                         for variant in args.variants},
+        })
     print(f"Artifacts: {run_dir}", flush=True)
 
 

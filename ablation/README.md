@@ -3,7 +3,7 @@
 本目录包含独立入口、配置及实验产物。Fast 沿用已完成的 single-frame
 训练结果，训练用 PG 缓存只读复用；各组从同一个 StreamForest 初始基座独立
 微调 Slow。默认每次训练和评测都使用 4 GPU，五组按顺序运行，不同时抢占 GPU。
-入口不会自动生成数据、训练 Fast、重新预计算 PG 或运行冒烟测试。
+普通运行不会自动生成数据、训练 Fast、重新预计算 PG；冒烟测试需要显式传入 `--smoke`。
 
 ## 分组与语义
 
@@ -104,6 +104,30 @@ bash ablation/run.sh --stage all --resume --run-dir ablation/runs/memory_sf_seed
 中断的预测。禁止默认覆盖已有 run，禁止换组后复用同一个 Slow 输出目录。
 若训练在第一个 checkpoint 保存前失败，恢复时从相同初始基座重新开始该组。
 
+普通训练现在默认使用之前 `wo_pemf` 成功续训时的 CUDA 同步与诊断：
+`CUDA_LAUNCH_BLOCKING=1`、Python 致命信号栈、分 rank 样本/前后向记录、显存统计，
+以及每层 SigLIP softmax 前后的记录。视觉编码仍每批 32 帧，训练参数不变。
+同步和日志会增加耗时及磁盘占用；需要关闭时可分别传 `--no-cuda-sync`、
+`--no-memory-log`，关闭显存记录仍保留样本与调用阶段日志。
+这些设置是诊断与规避手段，不能据此宣称段错误根因已解决。
+
+每次实际训练保存 `<variant>/diagnostics/train_<时间>/runtime_manifest.json`，记录
+实际命令、环境、源码指纹及恢复状态，并保存各 rank/worker 的 `*.fault.log`、
+`*.jsonl` 和 torchrun stdout/stderr。训练总日志仍为 `<variant>/logs/train.log`。
+从 checkpoint 恢复前检查模型/projector、所有 rank 的优化器及 RNG，恢复后检查
+Trainer、DeepSpeed、调度器步数。普通训练自动恢复本组最新 checkpoint。
+
+已有实验允许原版 `run.py`、`train.py` 到本次诊断集成版的精确指纹迁移，原始
+`run_manifest.json` 保持原样，迁移文件名记入 runtime manifest。其余源码、训练
+配置与输入指纹仍严格核对；额外改动必须使用新实验目录。
+
+例如恢复当前中断的 `wo_pool`，训练结束后继续 UCF 评测：
+
+```bash
+bash ablation/run.sh --stage all --variants wo_pool --datasets ucf-crime \
+  --run-dir ablation/runs/memory_sf_seed42_20261210_011206 --resume
+```
+
 仅重新汇总：
 
 ```bash
@@ -159,6 +183,20 @@ ablation/runs/<run>/
 若未来实现逐查询 PG 缓存，还应逐位置比较触发序列；当前汇总只核对计数。
 
 ## 显式运行 4 GPU 冒烟测试
+
+只验证普通训练入口的同步、诊断、模型更新及 checkpoint 保存：
+
+```bash
+bash ablation/run.sh --stage train --smoke --variants wo_pool wo_pemf
+```
+
+此模式通过正式训练路径运行，每组 2 个优化器步，使用 16 个真实长视频，保留
+64 帧上限、4 个 DataLoader worker、4 GPU、batch=1 和梯度累积=2，独立输出到
+`ablation/runs/smoke_run_<时间>/`。检查各 rank 的有限 loss、LoRA/projector 更新、
+参数同步、64 帧输入、softmax 日志及空的崩溃栈文件，汇总为 `smoke_report.json`。
+冒烟 fixture 与权重只用于验证；`--smoke` 拒绝复用正式实验目录。
+
+需要原有五组训练及 VAD 综合冒烟时运行：
 
 ```bash
 bash ablation/smoke.sh
