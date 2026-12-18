@@ -37,21 +37,27 @@ def _check_baseline(summary, row):
                 raise ValueError(f"{key}.{metric} mismatch: logged {expected}, replay {actual}")
 
 
-def evaluate(summary, videos, policies, seed, slow_threshold):
+def evaluate(summary, videos, policies, seed, slow_threshold, *,
+             replay_fn=replay, observer_factory=None, check_baseline=True):
     """Use withheld Slow outputs and GT for diagnostics only after all decisions."""
     pos = np.concatenate([v.positives for v in videos])
     neg = np.concatenate([v.negatives for v in videos])
     total = summary["total_triggers"]
     smoother = OnlineSmoother(summary["online_smooth_alpha"], summary["online_smooth_beta"])
+    if observer_factory:
+        full_online = [np.asarray(smoother.smooth_sequence(v.fused)) for v in videos]
     rows = []
     for policy in policies:
         raw, online = [], []
         calls = reuses = flips = new_fn = new_fp = 0
         drift = 0.0
-        for v in videos:
-            scores, called, reused, reference = replay(v, policy, summary["fusion_alpha"], seed)
+        observer = observer_factory() if observer_factory else None
+        for index, v in enumerate(videos):
+            scores, called, reused, reference = replay_fn(v, policy, summary["fusion_alpha"], seed)
             raw.append(scores)
             online.append(smoother.smooth_sequence(scores))  # resets at each video
+            if observer is not None:
+                observer.update(v, np.asarray(online[-1]), full_online[index], called, reused)
             calls += int(called.sum())
             reuses += int(reused.sum())
 
@@ -71,7 +77,9 @@ def evaluate(summary, videos, policies, seed, slow_threshold):
                    raw_auc=raw_auc, raw_ap=raw_ap, online_auc=online_auc, online_ap=online_ap,
                    reuse_mean_delta=drift / reuses if reuses else None,
                    reuse_flips=flips, reuse_new_fn=new_fn, reuse_new_fp=new_fp)
-        if policy.kind in ("full", "fast"):
+        if observer is not None:
+            row.update(observer.summary())
+        if check_baseline and policy.kind in ("full", "fast"):
             _check_baseline(summary, row)
         rows.append(row)
     full = next(r for r in rows if r["kind"] == "full")

@@ -21,6 +21,10 @@ class Video:
     gt: np.ndarray  # Query diagnostics only: label at last sampled frame.
     positives: np.ndarray  # Counts of original frames in each query window.
     negatives: np.ndarray
+    video_name: str
+    fps: float
+    query_frames: np.ndarray
+    events: tuple
 
 
 def resolve_input(path):
@@ -93,9 +97,12 @@ def _video(key, row, summary):
     starts = np.arange(0, n, width)
     ends = np.minimum(starts + width, n)
     # The last sampled frame precedes the end of its score's coverage window.
-    gt = labels[((ends - 1) // step) * step]
+    query_frames = ((ends - 1) // step) * step
+    gt = labels[query_frames]
     pos = np.add.reduceat(labels, starts, dtype=np.int64)
-    return Video(key, fast, fused, triggered, slow, gt, pos, ends - starts - pos)
+    intervals = tuple((max(0, a), min(n - 1, b)) for a, b in events if a < n)
+    return Video(key, fast, fused, triggered, slow, gt, pos, ends - starts - pos,
+                 row.get("video_name", key), fps, query_frames, intervals)
 
 
 def load_attempt(directory):

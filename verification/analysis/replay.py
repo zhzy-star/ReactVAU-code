@@ -61,7 +61,17 @@ def replay(video, policy, fusion_alpha, seed=42):
                 last = i
             reference[i] = last
 
-    called = reference == np.arange(len(reference))
+    return fuse_references(video, reference, fusion_alpha)
+
+
+def fuse_references(video, reference, fusion_alpha):
+    """Resolve -1 (Fast), self (new call) or an earlier actual Slow call."""
+    indices = np.arange(len(video.fast))
+    called = reference == indices
+    if (np.any(reference < -1) or np.any(reference > indices)
+            or np.any((reference >= 0) & ~video.triggered)
+            or not called[reference[reference >= 0]].all()):
+        raise ValueError("reference must point to an actual, causal Slow call")
     reused = (reference >= 0) & ~called
     scores = video.fast.astype(float, copy=True)
     # Preserve exact logged scores on real calls, including ties in AUC/AP.
